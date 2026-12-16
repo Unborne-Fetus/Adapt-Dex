@@ -43,6 +43,75 @@ function baseRom(){
   return b;
 }
 
+// The synthetic prose occupies deliberately different record offsets from
+// the fixture used in integration. A second equally plausible prose column
+// must never produce an arbitrary selection. Blank records stay blank.
+function installSyntheticProse(rom,ambiguous){
+  const itemStride=64,speciesStride=200,descBase=0x90000;
+  for(let id=1;id<=28;id++){
+    const a=descBase+id*320;
+    writeGba(rom,a,'An original test creature who plays near copper reeds '+id);
+    put32(rom,0x10000+id*speciesStride+144,0x08000000+a);
+    if(ambiguous){
+      writeGba(rom,a+80,'There is more than one plausible encyclopedia column '+id);
+      put32(rom,0x10000+id*speciesStride+172,0x08000000+a+80);
+    }
+    if(id<=25){
+      writeGba(rom,a+160,'Use this kit to clean the copper lamp '+id);
+      put32(rom,0x30000+id*itemStride+44,0x08000000+a+160);
+      if(ambiguous){
+        writeGba(rom,a+240,'A separate plausible item description here '+id);
+        put32(rom,0x30000+id*itemStride+52,0x08000000+a+240);
+      }
+    }
+  }
+  // One untrustworthy record can't replace the validated field or hide a name.
+  put32(rom,0x10000+17*speciesStride+144,0x07ffffff);
+  put32(rom,0x30000+17*itemStride+44,0x09ffffff);
+}
+const prose=baseRom();installSyntheticProse(prose,false);
+const proseScan=R.importRom(prose);
+assert.strictEqual(proseScan.data.species[1].pokedexEntry,
+  'An original test creature who plays near copper reeds 1');
+assert.strictEqual(proseScan.data.itemDetails[1].description,
+  'Use this kit to clean the copper lamp 1');
+assert(!proseScan.data.species[17].pokedexEntry);
+assert.strictEqual(proseScan.data.itemDetails[17].name,'Custom Item 17');
+assert(!proseScan.data.itemDetails[17].description);
+assert(!proseScan.complete,'Description recovery does not certify a complete reference index');
+// Modern ItemInfo can be verified independently of the ROM title. A
+// mismatched pocket in a familiar item invalidates the entire ABI guess.
+function modernItemRom(wrongPocket){
+  const b=baseRom();
+  const table=0xa0000,names=['','Master Ball','Ultra Ball','Great Ball','Potion','Oran Berry','Old Rod'];
+  put32(b,0x200+200,0x08000000+table);
+  b.fill(0,table,table+48*26);
+  for(let id=1;id<=25;id++){
+    const p=table+48*id,text=0xb0000+160*id;
+    writeGba(b,text,names[id]||'Shiny Test Kit '+id);
+    put32(b,p+20,0x08000000+text);
+    writeGba(b,text+48,'A handy kit for the train journey '+id);
+    put32(b,p+12,0x08000000+text+48);
+    put32(b,p,id===6?0:id*65);
+    b[p+30]=((id<=3?1:id===5?(wrongPocket?1:3):id===6?4:0)<<3)|1;
+  }
+  return b;
+}
+const modernItemScan=R.importRom(modernItemRom(false));
+assert.strictEqual(modernItemScan.data.itemDetails[1].price,65);
+assert.strictEqual(modernItemScan.data.itemDetails[1].pocket,'Poké Balls');
+assert.strictEqual(modernItemScan.data.itemDetails[5].pocket,'Berries');
+assert.strictEqual(modernItemScan.data.itemDetails[6].price,0);
+assert.strictEqual(modernItemScan.data.itemDetails[6].pocket,'Key Items');
+const badPocketItemScan=R.importRom(modernItemRom(true));
+assert(badPocketItemScan.data.itemDetails[5].description);
+assert.strictEqual(badPocketItemScan.data.itemDetails[5].price,undefined);
+assert.strictEqual(proseScan.data.itemDetails[1].price,undefined);
+const ambiguousProse=baseRom();installSyntheticProse(ambiguousProse,true);
+const ambiguousProseScan=R.importRom(ambiguousProse);
+assert(!ambiguousProseScan.data.species[1].pokedexEntry);
+assert(!ambiguousProseScan.data.itemDetails);
+
 // Verify that a ROM which replaces the first three Kanto starters can
 // still reveal its Fakémon without depending on Bulbasaur name anchors.
 const replaced=baseRom();
@@ -72,6 +141,21 @@ for(const modern of [false,true]){
   assert.deepStrictEqual(imported.data.species['5'].types,['Dragon']);
 }
 assert(!replacedScan.data.species['1'].types,'Unverified numeric type layout must not become a guessed typing');
+// Layout fixture: real rule bytes are decoded even for original species names.
+const evolutions=new Uint8Array(1024), base=0x08000000;
+const evoNames={species:{1:{name:'Seedling'},2:{name:'Bough'}},items:{42:'Dawn Link'}};
+put16(evolutions,0x80,1);put16(evolutions,0x82,29);put16(evolutions,0x84,2);
+put32(evolutions,0x88,base+0x130);
+put16(evolutions,0x8c,3);put16(evolutions,0x8e,42);put16(evolutions,0x90,2);
+put16(evolutions,0x98,0xffff);
+put16(evolutions,0x130,3);put16(evolutions,0x132,160);
+put16(evolutions,0x138,39);
+let recoveredEvolution=R.readModernEvolutionList(evolutions,base+0x80,1,evoNames,[]);
+assert.deepStrictEqual(recoveredEvolution.map(r=>r.compiledLabel),['Level 29 · Friendship 160 or higher','Dawn Link']);
+assert.deepStrictEqual(recoveredEvolution.map(r=>r.target),[2,2]);
+assert.deepStrictEqual(R.readModernEvolutionList(evolutions,0,1,evoNames,[]),[]);
+put16(evolutions,0x138,0xffff);
+assert.strictEqual(R.readModernEvolutionList(evolutions,base+0x80,1,evoNames,[]),null);
 // A non-indexed Emerald-family ROM must recover additional species, alternate
 // expansion item IDs, and validated compiled wild encounters when available.
 const custom=baseRom();
@@ -104,6 +188,74 @@ assert.strictEqual(customScan.counts.routes,9);
 assert.strictEqual(customScan.data.routeEncounters[0].mapGroup,2);
 assert(customScan.data.routeEncounters.some(a=>a.methods.some(m=>m.slots.some(slot=>slot.species===customSpecies))));
 assert(!customScan.complete,'Unindexed custom ROM must not claim complete coverage');
+assert(!customScan.data.routeEncounters[0].mapSectionName,'Numeric IDs are retained without linked map metadata');
+// Self-authored Emerald mapjson layout: two groups, genuine group slots,
+// region map records and a Thumb PC-relative literal pointing to the table.
+const namedMaps=custom.slice();
+const romPtr=n=>0x08000000+n;
+const group0=0x71000,group2=group0+4,groupRoot=group2+40,headers=0x71100;
+const layouts=0x71300,mapEvents=0x71340,tileset=0x71380,mapData=0x713A0,script=0x713E0;
+const namesTable=0x71400,thumbPc=0x71602,namesStart=0x71700;
+put32(namedMaps,groupRoot,romPtr(group0));
+put32(namedMaps,groupRoot+4,0); // empty group 1
+put32(namedMaps,groupRoot+8,romPtr(group2));
+put32(namedMaps,layouts,3);put32(namedMaps,layouts+4,4);
+put32(namedMaps,layouts+12,romPtr(mapData));
+put32(namedMaps,layouts+16,romPtr(tileset));put32(namedMaps,layouts+20,romPtr(tileset));
+for(let i=0;i<11;i++){
+  const h=headers+i*28;
+  put32(namedMaps,group0+i*4,romPtr(h));
+  put32(namedMaps,h,romPtr(layouts));put32(namedMaps,h+4,romPtr(mapEvents));
+  put32(namedMaps,h+8,romPtr(script));put32(namedMaps,h+12,0);
+  put16(namedMaps,h+18,1);
+  namedMaps[h+20]=i===3?2:i; // two distinct map IDs share one section.
+  namedMaps[h+22]=4;
+}
+for(let i=0;i<24;i++){
+  const at=namesTable+8*i,name=namesStart+32*i;
+  namedMaps.set([i%7,i%9,1,1],at);
+  put32(namedMaps,at+4,romPtr(name));
+  writeGba(namedMaps,name,'Quartz Vale '+i);
+}
+put16(namedMaps,thumbPc,0x4802);
+put32(namedMaps,0x7160C,romPtr(namesTable));
+const namedImport=R.importRom(namedMaps).data.routeEncounters;
+assert.strictEqual(namedImport[0].name,'Quartz Vale 2');
+assert.strictEqual(namedImport[1].name,namedImport[0].name);
+assert.notStrictEqual(namedImport[1].id,namedImport[0].id,'Shared region label must never replace map identity');
+assert.strictEqual(namedImport[0].mapSectionId,2);
+assert.strictEqual(namedImport[0].mapType,"MAP_TYPE_UNDERGROUND");
+const ambiguousMapNames=namedMaps.slice();
+ambiguousMapNames.copyWithin(0x71B00,namesTable,namesTable+24*8);
+put16(ambiguousMapNames,0x71C02,0x4802);
+put32(ambiguousMapNames,0x71C0C,romPtr(0x71B00));
+assert(!R.importRom(ambiguousMapNames).data.routeEncounters[0].mapSectionName,'Do not guess if two ROM tables validate');
+put32(namedMaps,group2+3*4,0);
+assert(!R.importRom(namedMaps).data.routeEncounters[0].mapSectionName,'Bad map header join falls back to numeric identities');
+// Object-event and modern trainerbattle bytecode layouts are source-defined.
+// Only the exact first opcode and a real known trainer ID prove a location.
+const locRom=new Uint8Array(4096),fakeTeams=[1,2,3,4,5,6].map(trainerId=>({trainerId})),locWarnings=[];
+const locHeaders=[{header:0x100,mapGroup:0,mapNumber:1,name:'Author Meadow'},{header:0x120,mapGroup:0,mapNumber:2,name:'Author Sea'}];
+for(let index=0;index<2;index++){
+  const eventsAt=0x200+index*0x20,objectsAt=0x300+index*0x60;
+  put32(locRom,locHeaders[index].header+4,romPtr(eventsAt));
+  locRom[eventsAt]=3;put32(locRom,eventsAt+4,romPtr(objectsAt));
+  for(let i=0;i<3;i++){
+    const o=objectsAt+i*24,id=index*3+i+1,s=0x500+id*0x40;
+    locRom[o]=i+1;put16(locRom,o+12,1);
+    put32(locRom,o+16,romPtr(s));
+    locRom[s]=id===3?0x05:0x5c; // jump omitted rather than traversed
+    locRom[s+1]=id===6?0x26:0x24; // dynamic rematch omitted
+    put16(locRom,s+3,id);
+    put32(locRom,s+9,romPtr(0x900)); // defeat text
+  }
+}
+R.readDirectTrainerLocations(locRom,locHeaders,fakeTeams,locWarnings);
+assert.strictEqual(fakeTeams[0].locations[0].location,'Author Meadow');
+assert.strictEqual(fakeTeams[4].locations[0].mapNumber,2);
+assert.strictEqual(fakeTeams[2].locations,undefined);
+assert.strictEqual(fakeTeams[5].locations,undefined);
+assert(locWarnings.some(w=>w.includes('4 trainers')));
 // Distinct, non-contiguous compiled encounter tables can represent new regions.
 const secondTable=0x78000;
 for(let map=0;map<7;map++){

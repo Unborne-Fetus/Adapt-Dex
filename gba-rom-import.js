@@ -343,6 +343,85 @@ function readLearnset(b,ptr,moves){
   }
   return null;
 }
+// Modern expansion evolution records are method, parameter, species and an
+// optional pointer to a terminated table of 8-byte extra conditions. These
+// describe the selected ROM's rules, not canonical Pokémon evolution data.
+var EVO_NAMES=['NONE','LEVEL','TRADE','ITEM','SPLIT_FROM_EVO','SCRIPT_TRIGGER','LEVEL_BATTLE_ONLY','BATTLE_END','SPIN'];
+function readEvolutionConditions(b,ptr,names,types){
+  if(!ptr)return [];
+  var p=offset(b,ptr,8),out=[];
+  if(p==null||p%2)return null;
+  for(var i=0;i<16&&p+8<=b.length;i++,p+=8){
+    var tag=u16(b,p),a=u16(b,p+2),other=u16(b,p+4);
+    if(tag===39)return out;
+    if(tag>=39)return null;
+    var time=['morning','day','evening','night'][a];
+    var named=function(table,id,fallback){var e=table&&table[id];return (typeof e==='string'?e:e&&e.name)||fallback+' #'+id;};
+    var text={
+      0:a===0?'Male':a===254?'Female':'Gender condition #'+a,
+      1:time?'During '+time:'Time condition #'+a,
+      2:time?'Not during '+time:'Excluded time #'+a,
+      3:'Friendship '+a+' or higher',4:'Attack > Defense',5:'Attack = Defense',6:'Attack < Defense',
+      7:'Holding '+named(names.items,a,'item'),
+      11:'Beauty '+a+' or higher',12:'Coolness '+a+' or higher',13:'Smartness '+a+' or higher',
+      14:'Toughness '+a+' or higher',15:'Cuteness '+a+' or higher',
+      16:'With '+named(names.species,a,'species')+' in the party',
+      17:'At map '+(a>>>8)+'.'+(a&255),18:'In map section #'+a,
+      19:'Knows '+named(names.moves,a,'move'),
+      20:'Trade for '+named(names.species,a,'species'),
+      21:'With a '+(types[a]||('type #'+a))+' Pokémon in the party',
+      23:'Knows a '+(types[a]||('type #'+a))+' move',
+      30:'Use '+named(names.moves,a,'move')+' '+other+' times',
+      35:'Walk '+a+' steps',37:'In region #'+a,38:'Not in region #'+a
+    }[tag];
+    out.push(text||('Additional ROM condition #'+tag+' ('+[a,other,u16(b,p+6)].join(', ')+')'));
+  }
+  return null;
+}
+function readModernEvolutionList(b,ptr,id,names,types){
+  if(!ptr)return [];
+  var p=offset(b,ptr,12),out=[];
+  if(p==null||p%4)return null;
+  for(var i=0;i<40&&p+12<=b.length;i++,p+=12){
+    var method=u16(b,p),param=u16(b,p+2),target=u16(b,p+4),cond=u32(b,p+8);
+    if(method===0xffff)return param===0&&target===0&&!cond&&i>0?out:null;
+    if(method>=EVO_NAMES.length||!names.species[target]||target===id||u16(b,p+6))return null;
+    if((method===1||method===6)&&param>100)return null;
+    if(method===3&&(!param||!names.items[param]))return null;
+    var conditions=readEvolutionConditions(b,cond,names,types);
+    if(!conditions)return null;
+    if(method===0)continue; // offspring-only entry, not a player evolution
+    var text=[null,param?'Level '+param:'Level up','Trade',names.items[param]||('Item #'+param),
+      'Split evolution','Overworld trigger',param?'Level '+param+' in battle':'Level up in battle','End of battle','Spin'][method];
+    out.push({target:target,method:'EVO_'+EVO_NAMES[method],parameter:param,
+      compiledLabel:[text].concat(conditions).join(' · '),conditions:conditions});
+  }
+  return null;
+}
+function enrichModernEvolutions(b,layout,data,warnings){
+  var learn=layout.learnPointerOffset;
+  if(!Number.isInteger(learn)||learn+16>layout.stride)return;
+  // The modern layout stores level-up, teachable, egg moves, then evolution
+  // pointers. Require corroborating independent lists before reading any.
+  var field=learn+12,ids=Object.keys(data.species||{}).map(Number),names=data,types=layout.typeNames;
+  var evidence=0,distinct=new Set(),failed=0,rows=new Map();
+  ids.forEach(function(id){
+    var ptr=u32(b,layout.base+id*layout.stride+field);
+    var row=readModernEvolutionList(b,ptr,id,names,types);
+    if(ptr){
+      if(row&&row.length){evidence++;distinct.add(ptr);}
+      else if(row==null)failed++;
+    }
+    if(row!=null)rows.set(id,row);
+  });
+  if(evidence<12||distinct.size<12||failed>evidence/5)return;
+  rows.forEach(function(row,id){
+    data.species[id].evolutions=row;
+    data.species[id].evolutionVerified=true;
+  });
+  warnings.push('Recovered evolution links from '+evidence+' compiled species records. Conditions that cannot be named are shown by their ROM IDs.');
+}
+
 function enrichModernSpecies(b,layout,species,moves,abilities,warnings){
   var rows=Object.keys(species),sample=rows.slice(0,80),anchored={bulbasaur:'Overgrow',
     charmander:'Blaze',squirtle:'Torrent',pikachu:'Static',treecko:'Overgrow',
@@ -407,6 +486,90 @@ function readShortDescription(b,ptr,max){
     else {var c=gbaChar(byte);if(c)out+=c;else unknown++;}
   }
   return '';
+}
+// Admit prose only behind a discovered record's aligned ROM pointer. Names,
+// binary data and unterminated text cannot identify a description field.
+function readReferenceProse(b,ptr,max,minWords){
+  var start=offset(b,ptr,1),out='',unknown=0;
+  if(start==null)return '';
+  for(var i=0;i<max&&start+i<b.length;i++){
+    var byte=b[start+i];
+    if(byte===255){
+      var description=out.replace(/ +/g,' ').trim();
+      var words=description.match(/[A-Za-zÀ-ÿ]{2,}/g)||[];
+      return unknown<=i/20&&description.length>=13&&words.length>=minWords
+        &&/[A-Za-zÀ-ÿ]/.test(description.charAt(0))?description:'';
+    }
+    if(byte===254||byte===250||byte===251)out+=' ';
+    else {
+      // Runtime controls, placeholders and macros are not literal prose.
+      if(byte===252||byte===253||byte===247||byte===249)return '';
+      var c=gbaChar(byte);if(c)out+=c;else {unknown++;out+=' ';}
+    }
+  }
+  return '';
+}
+function inferReferenceDescriptions(b,base,stride,names,nameOffset,max,minWords){
+  if(base==null||!Number.isInteger(stride)||stride<20||stride>2048)return null;
+  var ids=Object.keys(names).map(Number).filter(function(id){
+    return id>0&&base+id*stride+stride<=b.length;
+  }).sort(function(a,c){return a-c;});
+  if(ids.length<12)return null;
+  // Mix the initial entries with a stratified sample from the whole set so
+  // placeholder-heavy gaps cannot establish a field by themselves.
+  var sample=Array.from(new Set(ids.slice(0,24).concat(
+    Array.from({length:32},function(_,i){return ids[Math.floor(i*(ids.length-1)/31)];}))));
+  var candidates=[];
+  for(var field=0;field+4<=stride;field+=4){
+    if(field===nameOffset)continue;
+    var count=0,distinct=new Set(),firstCoverage=0;
+    for(var j=0;j<sample.length;j++){
+      var id=sample[j],record=base+id*stride;
+      var decoded=readReferenceProse(b,u32(b,record+field),max,minWords);
+      if(!decoded)continue;
+      count++;distinct.add(decoded);
+      if(j<12)firstCoverage++;
+    }
+    if(count>=Math.max(10,Math.ceil(sample.length*.62))&&firstCoverage>=7&&distinct.size>=8)
+      candidates.push({field:field,count:count,distinct:distinct.size});
+  }
+  if(!candidates.length)return null;
+  candidates.sort(function(a,c){return c.count-a.count||c.distinct-a.distinct;});
+  var winner=candidates[0],runner=candidates[1];
+  if(runner&&winner.count-runner.count<Math.max(3,Math.ceil(sample.length*.1)))return null;
+  var rows={};
+  for(var id of ids){
+    var prose=readReferenceProse(b,u32(b,base+id*stride+winner.field),max,minWords);
+    if(prose)rows[id]=prose;
+  }
+  return {rows:rows,field:winner.field};
+}
+// Known pokeemerald-expansion ItemInfo ABI. Gate on both pointer columns
+// and recognizable pockets, not record size or a particular ROM fingerprint.
+function readModernItemMetadata(b,base,table,nameField,descriptionField){
+  if(table.stride!==48||nameField!==20||descriptionField!==12)return null;
+  var pockets=['Items','Poké Balls','TMs & HMs','Berries','Key Items'],rows={};
+  var anchors=new Map([['potion',0],['rarecandy',0],['pokeball',1],['greatball',1],
+    ['ultraball',1],['masterball',1],['oranberry',3],['sitrusberry',3],['oldrod',4],['townmap',4]]);
+  var groups=new Set(),prices=new Set(),valid=0,total=0,mismatches=0;
+  Object.keys(table.names).forEach(function(id){
+    var p=base+Number(id)*48,totalName=recognizeName(table.names[id]);
+    if(p+48>b.length)return;
+    total++;
+    var pocket=b[p+30]>>>3,price=u32(b,p),expected=anchors.get(totalName);
+    if(/^tm0*1$/.test(totalName))expected=2;
+    if(expected!=null){
+      if(pocket===expected)groups.add(expected);
+      else mismatches++;
+    }
+    // Values exceeding common expansion shop limits are not evidence.
+    if(pocket>5||price>9999999)return;
+    valid++;prices.add(price);
+    rows[id]={price:price};
+    if(pocket<5)rows[id].pocket=pockets[pocket];
+  });
+  return total>=20&&valid>=Math.ceil(total*.95)&&mismatches===0&&groups.has(1)
+    &&groups.size>=3&&prices.has(0)&&prices.size>=6?rows:null;
 }
 function readModernMoveDetails(b,base,table,types){
   var rows={},valid=0,names=Object.keys(table.names);
@@ -494,6 +657,92 @@ function inferInlineNameTable(b,base,names,count,minStride,maxStride){
   }
   return null;
 }
+// Header modes and entropy coding described by pokeemerald-expansion's
+// decompression format. This implementation bounds every input and output read.
+function decodeSmolGba(b,start,maxBytes){
+  if(!Number.isInteger(start)||start<0||start+8>b.length)return null;
+  var word=u32(b,start), second=u32(b,start+4), mode=word&15;
+  var bytes=((word>>>4)&0x3fff)*4, ns=word>>>18, nl=second>>>19;
+  if(mode<1||mode>6||!bytes||bytes>(maxBytes||16384)||!ns||!nl||ns>bytes/2)return null;
+  var hasLo=mode>=4, hasSym=mode===2||mode===3||mode>=5, delta=mode===3||mode===6;
+  var off=start+8, state=second&63, bit=0, width=((second>>>6)&8191)*4;
+  function table(at){
+    if(at+12>b.length)return null;
+    var f=new Uint8Array(16), result=[];
+    for(var i=0;i<3;i++){
+      var part=u32(b,at+i*4);
+      for(var j=0;j<5;j++)f[5*i+j]=(part>>>(j*6))&63;
+      f[15]+=(part>>>30)<<(i*2);
+    }
+    for(var symbol=0;symbol<16;symbol++){
+      for(var x=f[symbol];x<2*f[symbol];x++){
+        var n=6-Math.floor(Math.log2(x)), base=(x<<n)-64;
+        result.push([symbol,n,base]);
+      }
+    }
+    return result.length===64?result:null;
+  }
+  var loTable=hasLo?table(off):null;if(hasLo){if(!loTable)return null;off+=12;}
+  var symTable=hasSym?table(off):null;if(hasSym){if(!symTable)return null;off+=12;}
+  if(!(hasLo||hasSym))width=0;
+  if(off+width+(hasSym?0:2*ns)+(hasLo?0:nl)>b.length)return null;
+  var input=off, result=new Uint16Array(bytes/2), sym=new Uint16Array(ns), lo=new Uint8Array(nl);
+  function nibble(t,last){
+    var entry=t[state], n=entry[1];
+    // The last symbol is encoded in the current state; its next state is not stored.
+    if(last)return entry[0];
+    if(bit+n>width*8)return -1;
+    var v=0;
+    for(var i=0;i<n;i++,bit++)v|=((b[input+(bit>>>3)]>>>(bit&7))&1)<<i;
+    state=entry[2]+v;
+    return entry[0];
+  }
+  if(hasLo)for(var i=0;i<nl;i++){
+    var a=nibble(loTable), z=nibble(loTable,!hasSym&&i===nl-1);
+    if(a<0||z<0)return null;
+    lo[i]=a|(z<<4);
+  }
+  off+=width;
+  if(hasSym){
+    var prev=0;
+    for(var j=0;j<ns;j++){
+      var w=0;
+      for(var k=0;k<4;k++){
+        var c=nibble(symTable,j===ns-1&&k===3);if(c<0)return null;
+        prev=delta?(prev+c)&15:c;
+        w|=prev<<(k*4);
+      }
+      sym[j]=w;
+    }
+  }else{
+    for(var q=0;q<ns;q++)sym[q]=u16(b,off+2*q);
+    off+=2*ns;
+  }
+  if(!hasLo)lo.set(b.subarray(off,off+nl));
+  var l=0, s=0, d=0;
+  function integer(){
+    if(l>=nl)return -1;
+    var x=lo[l++];if(!(x&128))return x;
+    return l<nl?(x&127)|(lo[l++]<<7):-1;
+  }
+  while(l<nl){
+    var length=integer(), distance=integer();
+    if(length<0||distance<=0)return null;
+    if(length){
+      if(s>=ns||d+length+1>result.length||distance>d+1)return null;
+      result[d++]=sym[s++];
+      for(var n=0;n<length;n++,d++)result[d]=result[d-distance];
+    }else{
+      if(s+distance>ns||d+distance>result.length)return null;
+      result.set(sym.subarray(s,s+distance),d); s+=distance; d+=distance;
+    }
+  }
+  if(d!==result.length||s!==ns)return null;
+  var output=new Uint8Array(bytes);
+  for(var p=0;p<result.length;p++){output[p*2]=result[p];output[p*2+1]=result[p]>>>8;}
+  return output;
+}
+
 function lz77(b,off,maxBytes){
   if(off==null||b[off]!==0x10||off+4>b.length)return null;
   var length=b[off+1]|(b[off+2]<<8)|(b[off+3]<<16);
@@ -576,11 +825,84 @@ function findModernIconLayout(b,header,layout,ids){
   if(!candidates.length||(candidates.length>1&&candidates[0].score-candidates[1].score<8))return null;
   return {pointer:candidates[0].field,selector:selector,paletteAt:paletteAt};
 }
-function collectIcons(b,header,layout,species,limit,warnings){
+// Modern expansion SpeciesInfo places normal/shiny palettes immediately
+// before its icon pointer. Front/back compressed sheets precede those palettes;
+// a small number of revision-specific fields may appear between them.
+function createBattleSpriteReader(b,layout,icon,ids){
+  if(!layout||!icon||!Number.isInteger(icon.pointer)||icon.pointer<24||icon.pointer+4>layout.stride)return null;
+  var palAt=icon.pointer-8,frameSize=2048,maxSheet=16384,fields=[],sample=ids.slice(0,80);
+  if(sample.length<24)return null;
+  function sheetOffset(ptr){
+    var off=offset(b,ptr,8);
+    if(off==null||off%4)return null;
+    var size=0;
+    if(b[off]===0x10)size=b[off+1]|b[off+2]<<8|b[off+3]<<16;
+    else {
+      var word=u32(b,off),mode=word&15,params=u32(b,off+4);
+      if(mode>=1&&mode<=6&&(word>>>18)>0&&(params>>>19)>0)
+        size=(word>>>4&0x3fff)*4;
+    }
+    return size>=frameSize&&size<=maxSheet&&size%frameSize===0?off:null;
+  }
+  function paletteAt(ptr){
+    var off=offset(b,ptr,32);
+    if(off==null||off%4)return null;
+    var palette=b[off]===0x10?lz77(b,off,32):null;
+    if(!palette||palette.length!==32)palette=b.subarray(off,off+32);
+    var colors=new Set();
+    for(var i=0;i<16;i++){
+      var color=u16(palette,i*2);
+      if(color==null||color>=0x8000)return null;
+      colors.add(color);
+    }
+    return colors.size>=3?palette:null;
+  }
+  function getPair(id,field){
+    if(!/^\d{1,5}$/.test(String(id))||+id<=0)return null;
+    var p=layout.base+Number(id)*layout.stride,
+      front=sheetOffset(u32(b,p+field)),back=sheetOffset(u32(b,p+field+4)),
+      normal=paletteAt(u32(b,p+palAt)),shiny=paletteAt(u32(b,p+palAt+4));
+    return front!=null&&back!=null&&normal?{front:front,back:back,normal:normal,shiny:shiny}:null;
+  }
+  // In addition to matching the sprite/palette shapes, require diverse pairs
+  // in many independent records. Never choose between close layout candidates.
+  for(var gaps=0;gaps<=3;gaps++){
+    var field=palAt-8-gaps*4;
+    if(field<layout.nameOffset+20)continue;
+    var seen=new Set(),score=0,shinyCount=0;
+    sample.forEach(function(id){
+      var pair=getPair(id,field);
+      if(pair&&pair.front!==pair.back){score++;seen.add(pair.front+':'+pair.back);if(pair.shiny)shinyCount++;}
+    });
+    if(score>=sample.length*.8&&seen.size>=12&&shinyCount>=score*.8)fields.push({field:field,score:score});
+  }
+  fields.sort(function(a,c){return c.score-a.score;});
+  if(!fields.length||fields.length>1&&fields[0].score-fields[1].score<sample.length*.15)return null;
+  var chosen=fields[0].field,pairs=new Map();
+  ids.forEach(function(id){
+    var pair=getPair(id,chosen);
+    if(pair)pairs.set(String(id),pair);
+  });
+  return {
+    count:pairs.size,
+    shinyCount:Array.from(pairs.values()).filter(function(pair){return !!pair.shiny;}).length,
+    get:function(id,side,shiny){
+      var pair=pairs.get(String(id));
+      if(!pair||(side!=='front'&&side!=='back')||(shiny&&!pair.shiny))return null;
+      var off=pair[side],sheet=b[off]===0x10?lz77(b,off,maxSheet):
+        typeof decodeSmolGba==='function'?decodeSmolGba(b,off,maxSheet):null;
+      if(!sheet||sheet.length<frameSize||sheet.length%frameSize)return null;
+      var frame=sheet.subarray(0,frameSize);
+      if(!frame.some(Boolean))return null;
+      return tilesToRgba(frame,shiny?pair.shiny:pair.normal,64,64);
+    }
+  };
+}
+function collectIcons(b,header,layout,species,limit,warnings,modernHint){
   var result={},ids=Object.keys(species),table=layout&&layout.iconTable,base=layout&&layout.speciesInfo&&asOffset(b,layout.speciesInfo.base,1);
   var palBase=header&&header.iconPalettes,ptrOff=layout&&layout.iconPointerOffset;
   var modern=base!=null&&layout.typeNames===MODERN_TYPES&&!table&&!Number.isInteger(ptrOff)
-    ?findModernIconLayout(b,header,layout,ids):null;
+    ?(modernHint===undefined?findModernIconLayout(b,header,layout,ids):modernHint):null;
   if(modern){
     ids.slice(0,limit||MAX_SPECIES).forEach(function(id){
       var p=base+id*layout.stride;
@@ -632,6 +954,68 @@ function collectIcons(b,header,layout,species,limit,warnings){
 // Some expansion forks store four time-of-day encounter sets per map, each
 // with five categories (land, water, rock, fishing and hidden). That compiled
 // header occupies 84 bytes instead of the vanilla 20-byte map record.
+// Expansion trainer art uses a two-pointer TrainerPicInfo array. The front
+// descriptor refers to a 64x64 tile frame and its embedded RGB555 palette.
+// Back records are validation anchors; only front graphics are rendered.
+function scanExpansionTrainerPortraits(b,teams){
+  var ids=Array.from(new Set((teams||[]).map(function(t){return t.portraitId;}).filter(function(id){
+    return Number.isInteger(id)&&id>=0&&id<256;
+  }))).sort(function(a,z){return a-z;});
+  if(ids.length<12)return null;
+  var cache=new Map(), span=(ids[ids.length-1]+1)*8;
+  function front(p){
+    var d=offset(b,u32(b,p),20);
+    if(d==null||d%4)return null;
+    if(cache.has(d))return cache.get(d);
+    var img=offset(b,u32(b,d),8),pal=offset(b,u32(b,d+4),32),animation=u32(b,d+8),
+      rotation=u16(b,d+16), result=null;
+    if(img!=null&&img%4===0&&pal!=null&&pal%2===0&&
+       (animation===0||offset(b,animation,4)!=null)&&rotation>=128&&rotation<=1024){
+      var sig=u32(b,img), mode=sig&15, total=mode===0?sig>>>8:((sig>>>4)&16383)*4;
+      if(total===2048&&((mode===0&&b[img]===16)||(mode>=1&&mode<=6))){
+        var colors=new Set();
+        for(var j=0;j<16;j++){
+          var c=u16(b,pal+j*2);if(c>32767){colors.clear();break;}
+          colors.add(c);
+        }
+        if(colors.size>=2)result={img:img,pal:pal,mode:mode};
+      }
+    }
+    if(cache.size<8192)cache.set(d,result);
+    return result;
+  }
+  function back(p){
+    var d=offset(b,u32(b,p),20);
+    return d!=null&&d%4===0&&b[d]===8&&b[d+1]<16&&offset(b,u32(b,d+4),4)!=null&&
+      offset(b,u32(b,d+12),32)!=null&&offset(b,u32(b,d+16),4)!=null;
+  }
+  function read(p){
+    var pixels=p.mode?decodeSmolGba(b,p.img,2048):lz77(b,p.img,2048);
+    return pixels&&pixels.length===2048&&pixels.some(function(x){return x!==0;})?
+      tilesToRgba(pixels,b.subarray(p.pal,p.pal+32),64,64):null;
+  }
+  var best=null, attempts=0, ambiguous=false;
+  for(var p=0;p+span<=b.length;p+=4){
+    if(b[p+3]<8||b[p+3]>9||b[p+7]<8||b[p+7]>9||b[p+15]<8||b[p+15]>9)continue;
+    if(!back(p+4)||!back(p+12)||!front(p)||!front(p+8))continue;
+    if(p>=8&&back(p-4)&&front(p-8))continue;
+    if(++attempts>128)return null;
+    var structural=0, matches={};
+    for(var j=0;j<ids.length;j++){var n=ids[j], desc=front(p+n*8);if(desc){structural++;matches[n]=desc;}}
+    if(structural<ids.length*.95||new Set(Object.values(matches).map(function(m){return m.img+':'+m.pal;})).size<ids.length*.5)continue;
+    var covered={};
+    Object.keys(matches).forEach(function(n){if(read(matches[n]))covered[n]=matches[n];});
+    var count=Object.keys(covered).length;
+    if(count<ids.length*.9)continue;
+    if(best&&best.count===count)ambiguous=true;
+    if(!best||count>best.count){best={count:count,table:covered};ambiguous=false;}
+  }
+  if(!best||ambiguous)return null;
+  return {count:best.count,read:function(id){
+    if(!Number.isInteger(id)||!Object.hasOwn(best.table,id))return null;
+    return read(best.table[id]);
+  }};
+}
 function scanTimedWildEncounters(b,speciesLimit,warnings){
   var limit=Math.min(b.length,32*1024*1024),stride=84,dayNames=['Morning','Day','Evening','Night'];
   var kinds=[
@@ -750,9 +1134,187 @@ function scanTimedWildEncounters(b,speciesLimit,warnings){
       });
     }
   }
-  warnings.push('Recovered '+areas.length+' expanded wild-encounter maps (populated time slots only) at ROM offset 0x'+bestAt.toString(16)+'. Custom names, exact availability and slot chances require a source-matched index.');
+  warnings.push('Recovered '+areas.length+' expanded wild-encounter maps (populated time slots only) at ROM offset 0x'+bestAt.toString(16)+'. Map-specific aliases, exact availability and slot chances require a source-matched index.');
   if(variantCount)warnings.push('Preserved '+variantCount+' alternate encounter tables separately; their activation rules are unknown.');
   return {areas:areas,count:areas.length};
+}
+
+// Emerald-style mapjson output stores group arrays consecutively immediately
+// before gMapGroups. Validate the complete join against the already recovered
+// encounter IDs before using a map header's region section byte. Section
+// labels can be shared by several floors/interiors; they are not map IDs.
+function addCompiledMapSectionNames(b,areas,warnings,rawTrainerProbe){
+  if(areas.length<6)return;
+  var base=0x08000000,limit=Math.min(b.length,32*1024*1024),byGroup=new Map(),lastGroup=-1;
+  for(var area of areas){
+    if(!byGroup.has(area.mapGroup))byGroup.set(area.mapGroup,[]);
+    byGroup.get(area.mapGroup).push(area.mapNumber);
+    lastGroup=Math.max(lastGroup,area.mapGroup);
+  }
+  function ptr(at,min){return offset(b,u32(b,at),min);}
+  function headerAt(slot){
+    var h=ptr(slot,28);
+    if(h==null||(h&3)||b[h+22]>16||!u16(b,h+18))return null;
+    var l=ptr(h,24),events=ptr(h+4,20);
+    if(l==null||(l&3)||events==null||(events&3)||ptr(h+8,1)==null||(u32(b,h+12)&&ptr(h+12,8)==null))return null;
+    var w=u32(b,l),height=u32(b,l+4);
+    if(!w||!height||w>512||height>512||ptr(l+12,w*height*2)==null||ptr(l+16,16)==null||ptr(l+20,16)==null)return null;
+    return h;
+  }
+  var sections=null,types=null,topology=null;
+  for(var at=0xc0;at+4*(lastGroup+1)<=limit;at+=4){
+    if(b[at+3]!==8&&b[at+3]!==9)continue;
+    var first=u32(b,at)-base;
+    if((first&3)||first<0xc0||at-first<areas.length*4||at-first>32768||headerAt(first)==null)continue;
+    var starts=[],previous=first-4,valid=true;
+    for(var g=0;g<=lastGroup;g++){
+      var word=u32(b,at+4*g);
+      if(!word&&!byGroup.has(g))continue;
+      var start=word-base;
+      if(start<=previous||start>=at||(start&3)||headerAt(start)==null){valid=false;break;}
+      starts.push({g:g,at:start});previous=start;
+    }
+    if(!valid)continue;
+    // A following group supplies the upper bound of the final selected group.
+    // Skip only null group placeholders (the generator emits no array).
+    var end=at;
+    for(var g=lastGroup+1;g<100&&at+4*g+4<=limit;g++){
+      var word=u32(b,at+4*g),start=word-base;
+      if(!word)continue;
+      if(start>previous&&start<at&&!(start&3)&&headerAt(start)!=null)end=start;
+      break;
+    }
+    var trial=new Map(),trialTypes=new Map(),uniqueSections=new Set(),headers=new Set();
+    for(var i=0;i<starts.length&&valid;i++){
+      var group=starts[i],bound=i+1<starts.length?starts[i+1].at:end;
+      for(var map of byGroup.get(group.g)||[]){
+        var slot=group.at+4*map,h=slot<bound?headerAt(slot):null;
+        if(h==null||headers.has(h)){valid=false;break;}
+        headers.add(h);
+        var section=b[h+20];
+        trial.set(group.g+':'+map,section);trialTypes.set(group.g+':'+map,b[h+22]);uniqueSections.add(section);
+      }
+    }
+    if(valid&&trial.size===areas.length&&uniqueSections.size>=4){
+      if(sections)return; // competing roots: keep the ordinary numeric labels
+      sections=trial;types=trialTypes;
+      if(rawTrainerProbe){
+        // Extend through the generated root's contiguous group spans. Reject
+        // extra roots that overlap a prior group's bound or lack real records.
+        for(var g=lastGroup+1;g<100&&at+4*g+4<=limit;g++){
+          var word=u32(b,at+4*g);
+          if(!word)continue;
+          var start=word-base;
+          if(start<=previous||start>=at||(start&3)||headerAt(start)==null)break;
+          starts.push({g:g,at:start});previous=start;
+        }
+        topology=[];
+        for(var i=0;i<starts.length;i++){
+          var span=starts[i],bound=i+1<starts.length?starts[i+1].at:at;
+          var size=(bound-span.at)/4,checkedHeaders=[];
+          if(size<1||size>255)continue;
+          for(var m=0;m<size;m++){
+            var h=headerAt(span.at+4*m);
+            if(h==null)break;
+            checkedHeaders.push({mapGroup:span.g,mapNumber:m,header:h});
+          }
+          if(checkedHeaders.length===size)topology.push.apply(topology,checkedHeaders);
+        }
+      }
+    }
+  }
+  if(!sections)return;
+  var mapTypes=['NONE','TOWN','CITY','ROUTE','UNDERGROUND','UNDERWATER','OCEAN_ROUTE','UNKNOWN','INDOOR','SECRET_BASE'];
+  for(var area of areas){
+    var type=mapTypes[types.get(area.mapGroup+':'+area.mapNumber)];
+    if(type)area.mapType='MAP_TYPE_'+type;
+  }
+  function regionRecord(at){
+    if(at+8>limit||b[at]>64||b[at+1]>64||b[at+2]<1||b[at+2]>32||b[at+3]<1||b[at+3]>32)return null;
+    var p=ptr(at+4,1);if(p==null)return null;
+    var name='',dynamic=false;
+    for(var i=p;i<Math.min(p+41,limit);i++){
+      var c=b[i];
+      if(c===0xff)return (name.trim().length>=2&&/[\p{L}]/u.test(name))||dynamic||i===p?{name:dynamic?'':name.trim()}:null;
+      // ROMs can encode a localized substitution (not a static name).
+      if(c===0xfd&&i+1<limit&&b[i+1]<0x40){dynamic=true;i++;continue;}
+      var ch=gbaChar(c);if(!ch)return null;
+      name+=ch;
+    }
+    return null;
+  }
+  // Require code-style Thumb literal references to the array start, plus a
+  // long run of actual RegionMapLocation records and encounter coverage.
+  // No per-ROM fingerprint, text seed, address, or region-number mapping.
+  var checked=new Set(),best=null;
+  for(var pc=0xc0;pc+2<limit;pc+=2){
+    if(b[pc+1]<0x48||b[pc+1]>0x4f)continue;
+    var p=ptr(((pc+4)&~3)+4*b[pc],8*24);
+    if(p==null||(p&3)||checked.has(p))continue;
+    if(!regionRecord(p)||!regionRecord(p+8)||!regionRecord(p+16)||!regionRecord(p+24))continue;
+    checked.add(p);
+    var names=[];
+    for(var i=0;i<256;i++){var r=regionRecord(p+8*i);if(!r)break;names.push(r.name);}
+    if(names.length<24||new Set(names.filter(Boolean)).size<16)continue;
+    var covered=0;
+    for(var id of sections.values())if(names[id])covered++;
+    if(covered<Math.max(6,Math.ceil(areas.length*.8)))continue;
+    if(best)return; // competing candidates: no guessed names
+    best=names;
+  }
+  if(!best)return;
+  var named=0;
+  for(var area of areas){
+    var section=sections.get(area.mapGroup+':'+area.mapNumber),name=best[section];
+    if(!name)continue;
+    area.name=name;
+    area.mapSectionName=name;
+    area.mapSectionId=section;
+    named++;
+  }
+  if(named)warnings.push('Read '+named+' encounter area labels from the ROM’s region map; floors can share a label. Unnamed areas retain their numerical map IDs.');
+  if(topology&&rawTrainerProbe){
+    for(var map of topology)map.name=best[b[map.header+20]];
+    readDirectTrainerLocations(b,topology,rawTrainerProbe.teams,warnings);
+  }
+}
+
+// Source-confirmed Expansion object templates and modern trainerbattle payload.
+// Never traverse scripts, and never infer encounters from trainer names/classes.
+function readDirectTrainerLocations(b,mapHeaders,teams,warnings){
+  var byId=new Map(),found=new Map(),matchedMaps=new Set();
+  for(var team of teams)if(team.trainerId>0)byId.set(team.trainerId,team);
+  for(var map of mapHeaders){
+    var events=offset(b,u32(b,map.header+4),20);
+    if(events==null||!b[events]||(events&3))continue;
+    var objects=offset(b,u32(b,events+4),b[events]*24);
+    if(objects==null||(objects&3))continue;
+    for(var i=0;i<b[events];i++){
+      var o=objects+i*24,type=u16(b,o+12),local=b[o];
+      if(!local||b[o+3]!==0||type<1||type>3)continue;
+      var s=offset(b,u32(b,o+16),41);
+      // Only a first-command trainerbattle on a normal trainer object.
+      // New-style scripts have fixed-size fields; rival setup and rematch
+      // do not prove which trainer is eventually selected here.
+      if(s==null||b[s]!==0x5c||(b[s+1]&0x42)||(b[s+2]&&b[s+2]!==local))continue;
+      var id=u16(b,s+3);
+      if(!byId.has(id)||(!u32(b,s+5)&&!u32(b,s+9)))continue;
+      if([5,9,13,20,24,28,32,36].some(function(delta){
+        var p=u32(b,s+delta);return p&&offset(b,p,1)==null;
+      }))continue;
+      var places=found.get(id);
+      if(!places){places=new Map();found.set(id,places);}
+      var key=map.mapGroup+':'+map.mapNumber;
+      places.set(key,{
+        location:map.name||('Map group '+map.mapGroup+' · map '+map.mapNumber),
+        method:'Direct trainer battle',mapGroup:map.mapGroup,mapNumber:map.mapNumber
+      });
+      matchedMaps.add(key);
+    }
+  }
+  if(found.size<4||matchedMaps.size<2)return;
+  for(var entry of found)byId.get(entry[0]).locations=Array.from(entry[1].values());
+  warnings.push('Verified map locations for '+found.size+' trainers from direct trainer objects; scripted battles may have no location.');
 }
 
 // Recover the standard compiled Emerald gWildMonHeaders structure when there
@@ -912,6 +1474,16 @@ function importRom(value,options){
       Object.keys(names).forEach(function(k){data.species[k]={name:names[k],constant:'SPECIES_ROM_'+k,romSpeciesId:Number(k)};});
     }
   }
+  if(!embedded&&speciesLayout&&data.species){
+    var dexDescriptions=inferReferenceDescriptions(b,asOffset(b,speciesLayout.base,1),
+      speciesLayout.stride,data.species,speciesLayout.nameOffset,320,6);
+    if(dexDescriptions){
+      Object.keys(dexDescriptions.rows).forEach(function(id){
+        if(!data.species[id].pokedexEntry)data.species[id].pokedexEntry=dexDescriptions.rows[id];
+      });
+      warnings.push('Recovered '+Object.keys(dexDescriptions.rows).length+' Pokédex descriptions from validated compiled species records.');
+    }
+  }
   var modernMoves=null, modernAbilities=null;
   if(!data.moves&&header&&header.moveNames!=null){data.moves=extractNames(b,header.moveNames,13,Math.min((rhh&&rhh.moves)||355,2048));}
   if(!data.moves&&header&&header.movesInfo!=null){
@@ -937,7 +1509,21 @@ function importRom(value,options){
         if(candidate){foundItems=candidate;break outerItems;}
       }
     }
-    if(foundItems)data.items=foundItems.names;
+    if(foundItems){
+      data.items=foundItems.names;
+      var itemDescriptions=inferReferenceDescriptions(b,header.itemsInfo,foundItems.stride,
+        foundItems.names,f,240,3);
+      if(itemDescriptions){
+        var itemMetadata=readModernItemMetadata(b,header.itemsInfo,foundItems,f,itemDescriptions.field);
+        data.itemDetails={};
+        Object.keys(data.items).forEach(function(id){
+          data.itemDetails[id]=Object.assign({name:data.items[id]},itemMetadata&&itemMetadata[id]);
+          if(itemDescriptions.rows[id])data.itemDetails[id].description=itemDescriptions.rows[id];
+        });
+        if(itemMetadata)warnings.push('Recovered prices and pocket fields from '+Object.keys(itemMetadata).length+' validated modern item records.');
+        warnings.push('Recovered '+Object.keys(itemDescriptions.rows).length+' item descriptions from validated compiled item records.');
+      }
+    }
   }
   if(!data.abilities&&((rhh&&rhh.abilitiesPointer!=null)||(header&&header.abilitiesInfo!=null))){
     var abilityAnchors={1:'Stench',2:'Drizzle',3:'Speed Boost'},abilityBase=(rhh&&rhh.abilitiesPointer!=null)?rhh.abilitiesPointer:header.abilitiesInfo;
@@ -967,25 +1553,40 @@ function importRom(value,options){
       });
       if(described>=ids.length*.65)data.abilityDetails=descriptions;
     }
-    if(data.species)speciesLayout.learnPointerOffset=enrichModernSpecies(b,speciesLayout,data.species,data.moves||{},data.abilities||{},warnings);
+    if(data.species){
+      speciesLayout.learnPointerOffset=enrichModernSpecies(b,speciesLayout,data.species,data.moves||{},data.abilities||{},warnings);
+      enrichModernEvolutions(b,speciesLayout,data,warnings);
+    }
   }
-  var icons={};
+  var icons={},battleSprites=null;
   if(data.species&&Object.keys(data.species).length){
-    icons=collectIcons(b,header, Object.assign({},layout,speciesLayout||{},{speciesInfo:speciesLayout||layout.speciesInfo}),data.species,MAX_SPECIES,warnings);
+    var artLayout=Object.assign({},layout,speciesLayout||{},{speciesInfo:speciesLayout||layout.speciesInfo});
+    var artIds=Object.keys(data.species).filter(function(id){return /^\d{1,5}$/.test(id)&&+id>0;});
+    var modernArt=!embedded&&speciesLayout&&speciesLayout.typeNames===MODERN_TYPES
+      ?findModernIconLayout(b,header,speciesLayout,artIds):null;
+    icons=collectIcons(b,header,artLayout,data.species,MAX_SPECIES,warnings,modernArt);
+    if(modernArt)battleSprites=createBattleSpriteReader(b,speciesLayout,modernArt,artIds);
   }
+  var rawEncounterAreas=null;
   if(!Array.isArray(data.routeEncounters)){
     var wildScan=scanWildEncounters(b,Math.max(386,Math.min(MAX_SPECIES,count)),warnings);
-    if(wildScan.areas.length)data.routeEncounters=wildScan.areas;
+    if(wildScan.areas.length){
+      rawEncounterAreas=wildScan.areas;
+      data.routeEncounters=wildScan.areas;
+    }
   }
-  var rawTrainerProbe=null;
+  var rawTrainerProbe=null,trainerPortraits=null;
   if(!Array.isArray(data.trainerTeams)&&rhh){
     rawTrainerProbe=scanExpansionTrainerTeams(b,rhh,data);
     if(rawTrainerProbe){
       data.trainerTeams=rawTrainerProbe.teams;
-      warnings.push('Raw ROM trainer rosters were verified structurally; battle locations, portraits and variant labels require a source-matched index.');
+      trainerPortraits=scanExpansionTrainerPortraits(b,rawTrainerProbe.teams);
+      warnings.push('The imported trainer rosters preserve compiled variants; in-game mode names require a source index.');
+      if(!trainerPortraits)warnings.push('No compatible compiled trainer portrait table could be validated.');
     }
   }
   if(!Array.isArray(data.trainerTeams))warnings.push('Trainer teams are not indexed in this ROM; a validated ROM metadata manifest is required for complete trainer data.');
+  if(rawEncounterAreas)addCompiledMapSectionNames(b,rawEncounterAreas,warnings,rawTrainerProbe);
   if(!Array.isArray(data.routeEncounters))warnings.push('Unable to identify a reliable compiled wild-encounter table; complete routes and maps require a source-matched ROM metadata index.');
   if(!header)warnings.push('The standard Emerald GF ROM header was not located.');
   if(!rhh)warnings.push('Expansion metadata (RHHEXP) was not located; species limits may be incomplete.');
@@ -1009,7 +1610,7 @@ function importRom(value,options){
   var isComplete=!!embedded&&!missingIndexFields.length;
   if(embedded&&missingIndexFields.length)
     warnings.push('This ROM has an incomplete reference index: '+missingIndexFields.join(', ')+'. Missing fields are not verified.');
-  return {details:details,header:header,rhh:rhh,rawTrainerProfile:rawTrainerProbe?{profile:rawTrainerProbe.profile,slots:rawTrainerProbe.slots,banks:rawTrainerProbe.banks}:null,data:data,icons:icons,iconUrls:urls,shinyIconUrls:shinyUrls,counts:counts,source:source,warnings:warnings,complete:isComplete,missingIndexFields:missingIndexFields,saveProfile:indexedSaveProfile};
+  return {details:details,header:header,rhh:rhh,trainerPortraits:trainerPortraits,rawTrainerProfile:rawTrainerProbe?{profile:rawTrainerProbe.profile,slots:rawTrainerProbe.slots,banks:rawTrainerProbe.banks}:null,data:data,battleSprites:battleSprites,icons:icons,iconUrls:urls,shinyIconUrls:shinyUrls,counts:counts,source:source,warnings:warnings,complete:isComplete,missingIndexFields:missingIndexFields,saveProfile:indexedSaveProfile};
 }
 // A CRC verifies transport integrity. A SHA-256 digest additionally binds the
 // source-exported metadata to the exact live compiled ROM that was indexed.
@@ -1132,5 +1733,5 @@ async function importRomAsync(value,options){
   else imported.warnings.push(integrity.reason||'Indexed ROM source identity could not be verified.');
   return imported;
 }
-return {scanExpansionTrainerTeams:scanExpansionTrainerTeams,scanTimedWildEncounters:scanTimedWildEncounters,scanWildEncounters:scanWildEncounters,importRomAsync:importRomAsync,verifyIndexedSource:verifyIndexedSource,sha256Hex:sha256Hex,portableSha256:portableSha256,importRom:importRom,readIcon:readIcon,tilesToRgba:tilesToRgba,lz77:lz77,crc32:crc32,gbaString:gbaString,scanHeader:scanHeader,scanRhh:scanRhh,inferSpeciesLayoutFromStructure:inferSpeciesLayoutFromStructure,parseEmbedded:parseEmbedded,MAGIC:MAGIC};
+return {readDirectTrainerLocations:readDirectTrainerLocations,scanExpansionTrainerPortraits:scanExpansionTrainerPortraits,decodeSmolGba:decodeSmolGba,createBattleSpriteReader:createBattleSpriteReader,readModernEvolutionList:readModernEvolutionList,scanExpansionTrainerTeams:scanExpansionTrainerTeams,scanTimedWildEncounters:scanTimedWildEncounters,scanWildEncounters:scanWildEncounters,importRomAsync:importRomAsync,verifyIndexedSource:verifyIndexedSource,sha256Hex:sha256Hex,portableSha256:portableSha256,importRom:importRom,readIcon:readIcon,tilesToRgba:tilesToRgba,lz77:lz77,crc32:crc32,gbaString:gbaString,scanHeader:scanHeader,scanRhh:scanRhh,inferSpeciesLayoutFromStructure:inferSpeciesLayoutFromStructure,parseEmbedded:parseEmbedded,MAGIC:MAGIC};
 });

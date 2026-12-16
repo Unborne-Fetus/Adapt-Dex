@@ -21,10 +21,10 @@ function coverage(rom){
   record('species','Pokémon and Fakémon',species>0,species,indexed?'source-indexed species':'identified ROM species','Base stats and forms depend on the table layout.');
   record('moves','Moves',moves>0,moves,indexed?'source-indexed moves':'ROM move names',indexed?'Move details from source':'Descriptions and effects may be incomplete.');
   record('abilities','Abilities',abilities>0,abilities,indexed?'source-indexed abilities':'ROM ability names','Effects may need the source index.');
-  record('items','Items',items>0,items,indexed?'source-indexed items':'ROM item names',indexed?'Item metadata from source':'Pockets, descriptions and availability may be missing.');
+  record('items','Items',items>0,items,indexed?'source-indexed items':count(data.itemDetails)?'compiled item records':'ROM item names',indexed?'Item metadata from source':'Pockets, descriptions and availability may be missing.');
   record('wild','Wild encounters',Array.isArray(data.routeEncounters),encounters,indexed?'source-indexed encounters':'validated compiled map groups','Unindexed map names, scripts, probabilities and modified slot structures are not guaranteed.');
   record('maps','All maps and new routes',Array.isArray(data.mapCatalog),maps,indexed?'source-indexed map catalog':'unavailable','Full custom map names and maps without wild encounters require source-matched data.');
-  record('trainers','Trainer teams',Array.isArray(data.trainerTeams),trainers,indexed?'source-indexed teams':'unavailable','Dynamic battle teams and difficulty modes may not be statically recoverable.');
+  record('trainers','Trainer teams',Array.isArray(data.trainerTeams),trainers,indexed?'source-indexed teams':trainers?'compiled trainer rosters':'unavailable','Dynamic battle teams and difficulty modes may not be statically recoverable.');
   record('icons','Pokémon icons',normalIcons>0,normalIcons,'identified icon tables or indexed artwork','Some custom palettes may be ambiguous.');
   record('shiny','Shiny icon artwork',shinies>0,shinies,indexed?'indexed artwork':'unavailable','Normal palette rendering does not imply shiny art was recovered.');
   // An index with only some graphics is not full sprite coverage.
@@ -35,10 +35,20 @@ function coverage(rom){
   var speciesEntries=Object.values(data.species||{}).filter(function(v){return v&&typeof v==='object';});
   var battleSprites=speciesEntries.filter(function(v){return !!v.frontSprite&&!!v.backSprite;}).length;
   var shinySprites=speciesEntries.filter(function(v){return !!v.frontShinySprite&&!!v.backShinySprite;}).length;
+  var rawArt=!indexed&&rom&&rom.battleSprites;
+  if(rawArt){battleSprites=rawArt.count;shinySprites=rawArt.shinyCount;}
+  var dexEntries=speciesEntries.filter(function(v){return !!v.pokedexEntry;}).length;
+  var evolutions=speciesEntries.filter(function(v){return v.evolutionVerified||(v.evolutions||[]).length;}).length;
+  var portraits=rom&&rom.trainerPortraits?rom.trainerPortraits.count:0;
+  var trainerLocations=Array.isArray(data.trainerTeams)?data.trainerTeams.filter(function(t){return (t.locations||[]).length;}).length:0;
+  record('dexEntries','Pokédex entries',dexEntries>0,dexEntries,indexed?'source-indexed descriptions':'compiled species descriptions','Texts are read from this ROM when identifiable.');
+  record('evolutions','Evolution records',evolutions>0,evolutions,indexed?'source-indexed evolution data':'compiled evolution data','Species with unverified paths are marked as such.');
+  record('trainerPortraits','Trainer portraits',portraits>0,portraits,'compiled trainer picture references','Static art is decoded on demand.');
+  record('trainerLocations','Trainer locations',trainerLocations>0,trainerLocations,indexed?'source-indexed event locations':'verified fixed map events','Dynamic events, rematches and linked scripts may be absent.');
   var cries=speciesEntries.filter(function(v){return !!v.cry;}).length;
-  record('battleSprites','Front/back battle sprites',battleSprites>0,battleSprites,indexed?'portable source-indexed artwork':'unavailable',
+  record('battleSprites','Front/back battle sprites',battleSprites>0,battleSprites,indexed?'portable source-indexed artwork':rawArt?'compiled front/back references':'unavailable',
     'Full coverage requires front and back art for each supported species.');
-  record('shinySprites','Shiny battle sprites',shinySprites>0,shinySprites,indexed?'portable source-indexed artwork':'unavailable',
+  record('shinySprites','Shiny battle sprites',shinySprites>0,shinySprites,indexed?'portable source-indexed artwork':rawArt?'compiled shiny palette references':'unavailable',
     'Only true shiny artwork is counted, not recolored normal icons.');
   record('cries','Pokémon cries',cries>0,cries,indexed?'portable source-indexed audio':'unavailable',
     'Custom cries must be included in the ROM index.');

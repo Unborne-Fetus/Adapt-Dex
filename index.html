@@ -2906,7 +2906,7 @@ function renderAll(){
   renderPokedex();
 }
 
-function isRouteArea(area){ return area.mapType === 'MAP_TYPE_ROUTE'; }
+function isRouteArea(area){ return area.mapType === 'MAP_TYPE_ROUTE'||area.mapType === 'MAP_TYPE_OCEAN_ROUTE'; }
 function matchesEncounterMethod(method, filter){
   if (filter === 'all') return true;
   if (filter === 'old_rod') return method.type === 'fishing_mons' && method.name === 'Old Rod';
@@ -2949,13 +2949,17 @@ function routeListDisplayName(name){
 function consolidateRouteAreas(areas){
   var groups=[], byKey=Object.create(null);
   (areas||[]).forEach(function(area){
-    var groupName=canonicalLocationName(area,areas);
-    var key=groupName.toLowerCase();
+    // Raw ROM group/number pairs uniquely identify maps. The trailing number
+    // is NOT a floor suffix; collapsing by name was merging a whole map group.
+    var raw=Number.isInteger(area.mapGroup)&&Number.isInteger(area.mapNumber);
+    var groupName=raw?area.name:canonicalLocationName(area,areas);
+    var key=raw?'raw:'+area.mapGroup+':'+area.mapNumber:groupName.toLowerCase();
     var group=byKey[key];
     if(!group){
       group={
         id:'GROUP_'+key.replace(/[^a-z0-9]+/g,'_'),
         name:groupName,
+        rawMap:raw?area.mapGroup+'.'+area.mapNumber:null,
         mapType:area.mapType,
         gameRegion:area.gameRegion,
         region:area.region,
@@ -3013,7 +3017,7 @@ function renderRouteEncounters(){
     var methods = (area.methods || []).filter(function(method){ return matchesEncounterMethod(method, methodFilter); });
     if (!methods.length) return false;
     if (!query) return true;
-    if ((area.name || '').toLowerCase().includes(query) || (area.id || '').toLowerCase().includes(query)) return true;
+    if ((area.name || '').toLowerCase().includes(query) || (area.id || '').toLowerCase().includes(query) || (area.rawMap||'')===query) return true;
     return methods.some(function(method){
       return method.slots.some(function(slot){
         return speciesName(slot.species).toLowerCase().includes(query) ||
@@ -3034,13 +3038,15 @@ function renderRouteEncounters(){
     return;
   }
   if (!filtered.some(function(area){ return area.id === selectedRouteId; })) selectedRouteId = filtered[0].id;
+  var repeatNames=new Map();
+  locationData.forEach(function(area){repeatNames.set(area.name,(repeatNames.get(area.name)||0)+1);});
   filtered.forEach(function(area){
     var methods = area.methods.filter(function(method){ return matchesEncounterMethod(method, methodFilter); });
     var speciesCount = new Set();
     methods.forEach(function(method){ method.slots.forEach(function(slot){ speciesCount.add(slot.species); }); });
     var btn = el('button', {class:'route-location' + (area.id === selectedRouteId ? ' active' : '')});
     btn.appendChild(el('span', {text:routeListDisplayName(area.name)}));
-    btn.appendChild(el('small', {text:speciesCount.size + ' species'}));
+    btn.appendChild(el('small', {text:(area.rawMap&&repeatNames.get(area.name)>1?'Map '+area.rawMap+' · ':'')+speciesCount.size + ' species'}));
     btn.addEventListener('click', function(){ selectedRouteId = area.id; renderRouteEncounters(); });
     list.appendChild(btn);
   });
@@ -3048,7 +3054,7 @@ function renderRouteEncounters(){
   var selected = filtered.find(function(area){ return area.id === selectedRouteId; });
   detail.innerHTML = '';
   detail.appendChild(el('h2', {text:selected.name}));
-  detail.appendChild(el('div', {class:'route-subtitle', text:(isRouteArea(selected) ? 'Route' : 'Area') + ' · '+(currentRomReport?'Imported ROM':'selected game')+' wild encounters'}));
+  detail.appendChild(el('div', {class:'route-subtitle', text:(isRouteArea(selected) ? 'Route' : 'Area') + ' · '+(currentRomReport?'Imported ROM':'selected game')+' wild encounters'+(selected.rawMap?' · Map '+selected.rawMap:'')}));
   selected.methods.filter(function(method){ return matchesEncounterMethod(method, methodFilter); }).forEach(function(method){
     var card = el('section', {class:'encounter-card'});
     var heading = el('div', {class:'encounter-heading'});
@@ -3101,6 +3107,8 @@ function dexTitleCase(value){
   return String(value || '').replace(/^(EVO|ITEM|MOVE|TYPE|MAPSEC)_/, '').toLowerCase().replace(/(^|_)([a-z])/g, function(_,space,ch){ return (space ? ' ' : '') + ch.toUpperCase(); });
 }
 function formatEvolutionMethod(evo){
+  if(evo.alternatives)return Array.from(new Set(evo.alternatives.map(formatEvolutionMethod))).join(' or ');
+  if(evo.compiledLabel)return evo.compiledLabel;
   var method = String(evo.method || '').replace(/^EVO_/, '');
   var parameter = String(evo.parameter || '').trim();
   if (method === 'LEVEL') return 'Level ' + (parameter.match(/\d+/) || ['?'])[0];
@@ -3294,6 +3302,25 @@ function pokemonPronunciationText(name){
   return parts.join('').replace(/-{2,}/g,'-');
 }
 
+// Session-scoped, bounded cache: only the detail card builds PNGs from the
+// selected ROM; importing a ROM never encodes every species/frame.
+var dexBattleSpriteCache=new Map(), dexBattleSpriteSource=null;
+function rawDexBattleSprite(id,side,shiny){
+  var source=currentRomReport&&currentRomReport.data===ROM_ACTIVE_DATA&&currentRomReport.battleSprites;
+  if(source!==dexBattleSpriteSource){dexBattleSpriteCache.clear();dexBattleSpriteSource=source;}
+  if(!source)return null;
+  var key=id+':'+side+':'+Number(!!shiny);
+  if(dexBattleSpriteCache.has(key))return dexBattleSpriteCache.get(key);
+  var pixels=source.get(id,side,shiny);
+  if(!pixels)return null;
+  var canvas=document.createElement('canvas');canvas.width=64;canvas.height=64;
+  var ctx=canvas.getContext('2d');if(!ctx)return null;
+  var frame=ctx.createImageData(64,64);frame.data.set(pixels);ctx.putImageData(frame,0,0);
+  var url=canvas.toDataURL('image/png');
+  if(dexBattleSpriteCache.size>=48)dexBattleSpriteCache.delete(dexBattleSpriteCache.keys().next().value);
+  dexBattleSpriteCache.set(key,url);
+  return url;
+}
 function makeDexSpriteCard(url,label,animationUrl){
   var card=el('div',{class:'dex-sprite-card'});
   if(url || animationUrl){
@@ -3439,12 +3466,19 @@ function dexEvolutionFamilies(id, allSpecies){
 
   var paths=[];
   function walkDown(node,path,edges,visited){
-    if(visited[node]) return;
+    if(visited[node]||path.length>24||paths.length>=96) return;
     var nextVisited=Object.assign({},visited); nextVisited[node]=true;
     var species=allSpecies[String(node)]||{};
-    var outgoing=(species.evolutions||[]).filter(function(evo){
-      var target=allSpecies[String(evo.target)]||{};
-      return !target.isMega&&!target.isGmax;
+    var byTarget=new Map();
+    (species.evolutions||[]).forEach(function(evo){
+      var target=allSpecies[String(evo.target)];
+      if(!target||target.isMega||target.isGmax||nextVisited[evo.target])return;
+      var alternatives=byTarget.get(Number(evo.target))||[];
+      alternatives.push(evo);
+      byTarget.set(Number(evo.target),alternatives);
+    });
+    var outgoing=Array.from(byTarget,function(pair){
+      return pair[1].length===1?pair[1][0]:Object.assign({},pair[1][0],{alternatives:pair[1]});
     });
     if(!outgoing.length){
       paths.push({nodes:path.concat(node),edges:edges.slice()});
@@ -3525,8 +3559,10 @@ function makeDexTransformationGroup(allSpecies,node){
 function renderDexEvolutionLines(allSpecies,id){
   var wrap=el('div',{class:'dex-evolution-wrap'});
   var paths=dexEvolutionFamilies(Number(id),allSpecies);
-  if(!paths.length){
-    wrap.appendChild(el('div',{class:'dex-muted',text:'No evolution data is available.'}));
+  var focus=allSpecies[String(id)]||{};
+  var unverified=currentRomReport&&currentRomReport.source==='rom-tables'&&!focus.evolutionVerified;
+  if(!paths.length||(unverified&&paths.every(function(path){return path.nodes.length===1;}))){
+    wrap.appendChild(el('div',{class:'dex-muted',text:'Evolution data could not be verified for this Pokémon.'}));
     return wrap;
   }
   paths.forEach(function(path){
@@ -3594,10 +3630,10 @@ function renderPokedexDetail(allSpecies, id, detail){
   detail.appendChild(hero);
 
   var spriteGrid=el('section',{class:'dex-sprite-grid'});
-  spriteGrid.appendChild(makeDexSpriteCard(species.frontSprite,'Front',species.frontAnimation));
-  spriteGrid.appendChild(makeDexSpriteCard(species.backSprite,'Back',species.backAnimation));
-  spriteGrid.appendChild(makeDexSpriteCard(species.frontShinySprite,'Shiny Front',species.frontShinyAnimation));
-  spriteGrid.appendChild(makeDexSpriteCard(species.backShinySprite,'Shiny Back',species.backShinyAnimation));
+  spriteGrid.appendChild(makeDexSpriteCard(species.frontSprite||(!species.frontAnimation&&rawDexBattleSprite(id,'front',false)),'Front',species.frontAnimation));
+  spriteGrid.appendChild(makeDexSpriteCard(species.backSprite||(!species.backAnimation&&rawDexBattleSprite(id,'back',false)),'Back',species.backAnimation));
+  spriteGrid.appendChild(makeDexSpriteCard(species.frontShinySprite||(!species.frontShinyAnimation&&rawDexBattleSprite(id,'front',true)),'Shiny Front',species.frontShinyAnimation));
+  spriteGrid.appendChild(makeDexSpriteCard(species.backShinySprite||(!species.backShinyAnimation&&rawDexBattleSprite(id,'back',true)),'Shiny Back',species.backShinyAnimation));
   detail.appendChild(spriteGrid);
 
   var grid = el('div', {class:'dex-grid'});
@@ -3658,7 +3694,7 @@ function renderPokedexDetail(allSpecies, id, detail){
 
   var dexEntryCard=el('section',{class:'dex-card full'});
   dexEntryCard.appendChild(el('h4',{text:'Pokédex Entry'}));
-  dexEntryCard.appendChild(el('div',{class:species.pokedexEntry?'':'dex-muted',text:species.pokedexEntry || 'No Pokédex description is present in the loaded game data. Re-run the Brisk data extractor to populate it.'}));
+  dexEntryCard.appendChild(el('div',{class:species.pokedexEntry?'':'dex-muted',text:species.pokedexEntry || 'No Pokédex entry could be verified in the loaded game data.'}));
   grid.appendChild(dexEntryCard);
 
   var locations=el('section',{class:'dex-card full'});
@@ -3711,6 +3747,25 @@ function trainerSearchText(t){
   });
   return parts.filter(Boolean).join(' ').toLowerCase();
 }
+var trainerPortraitCache=new WeakMap();
+function trainerPortraitSrc(t){
+  if(t.portrait)return t.portrait;
+  var report=currentRomReport, source=report&&report.data===ROM_ACTIVE_DATA&&report.trainerPortraits;
+  if(!source||!Number.isInteger(t.portraitId))return null;
+  var cache=trainerPortraitCache.get(report);
+  if(!cache){cache=new Map();trainerPortraitCache.set(report,cache);}
+  if(cache.has(t.portraitId))return cache.get(t.portraitId);
+  var pixels=source.read(t.portraitId), url=null;
+  if(pixels){
+    var canvas=document.createElement('canvas');canvas.width=64;canvas.height=64;
+    var ctx=canvas.getContext('2d');
+    if(ctx){
+      var frame=ctx.createImageData(64,64);frame.data.set(pixels);ctx.putImageData(frame,0,0);
+      url=canvas.toDataURL('image/png');
+    }
+  }
+  cache.set(t.portraitId,url);return url;
+}
 function renderTrainerTeams(){
   var list=document.getElementById('trainer-list'), detail=document.getElementById('trainer-detail');
   if(!list||!detail) return;
@@ -3735,10 +3790,11 @@ function renderTrainerTeams(){
     return;
   }
   if(!filtered.some(function(t){return t.constant===selectedTrainerConstant;})){selectedTrainerConstant=filtered[0].constant;selectedTrainerRoster=1;}
-  filtered.forEach(function(t){
+  appendChunkedButtons(list,filtered,function(t){
     var btn=el('button',{class:'trainer-entry'+(t.constant===selectedTrainerConstant?' active':'')});
-    if(t.portrait){
-      var portrait=el('img',{src:t.portrait,alt:'',style:'width:48px;height:48px;object-fit:contain;image-rendering:pixelated;flex:none;'}); portrait.loading='lazy'; portrait.decoding='async';
+    var portraitSrc=trainerPortraitSrc(t);
+    if(portraitSrc){
+      var portrait=el('img',{src:portraitSrc,alt:'',style:'width:48px;height:48px;object-fit:contain;image-rendering:pixelated;flex:none;'}); portrait.loading='lazy'; portrait.decoding='async';
       btn.appendChild(portrait);
     }
     var left=el('span',{class:'trainer-entry-text'});
@@ -3747,13 +3803,14 @@ function renderTrainerTeams(){
     btn.appendChild(left);
     btn.appendChild(el('span',{class:'trainer-entry-count',text:(t.party||[]).length+' mon'}));
     btn.addEventListener('click',function(){selectedTrainerConstant=t.constant;selectedTrainerRoster=1;renderTrainerTeams();});
-    list.appendChild(btn);
-  });
+    return btn;
+  },120);
   var t=filtered.find(function(x){return x.constant===selectedTrainerConstant;});
   if(!t) return;
   var head=el('section',{class:'trainer-detail-head'});
-  if(t.portrait){
-    var trainerHero=el('img',{src:t.portrait,alt:(t.name||'Trainer')+' battle sprite',style:'width:120px;height:120px;object-fit:contain;image-rendering:pixelated;float:right;margin-left:18px;'}); trainerHero.loading='lazy'; trainerHero.decoding='async'; head.appendChild(trainerHero);
+  var heroSrc=trainerPortraitSrc(t);
+  if(heroSrc){
+    var trainerHero=el('img',{src:heroSrc,alt:(t.name||'Trainer')+' battle sprite',style:'width:120px;height:120px;object-fit:contain;image-rendering:pixelated;float:right;margin-left:18px;'}); trainerHero.loading='lazy'; trainerHero.decoding='async'; head.appendChild(trainerHero);
   }
   head.appendChild(el('h2',{text:t.name||t.constant.replace(/^TRAINER_/,'')}));
   var meta=el('div',{class:'trainer-meta'});
@@ -3852,8 +3909,10 @@ function renderItems(){
   var q=(document.getElementById('item-search').value||'').trim().toLowerCase();
   var order=(document.getElementById('item-order')||{}).value||'alphabetical';
   var ids=Object.keys(all).filter(function(id){
-    var it=all[id]||{};if(Number(id)<=0 || /^ITEM_USE_/.test(it.constant||'') || !it.description || /^\?+$/.test(it.description.trim()))return false;
-    var hay=[it.name,it.constant,it.description,id,'#'+id];
+    var it=all[id]||{},romItems=currentRomReport&&currentRomReport.source==='rom-tables';
+    if(Number(id)<=0 || /^ITEM_USE_/.test(it.constant||''))return false;
+    if(romItems?!it.name||/^[-? ]+$/.test(it.name.trim()):!it.description||/^\?+$/.test(it.description.trim()))return false;
+    var hay=[it.name,it.constant,it.description,it.pocket,id,'#'+id];
     (it.locations||[]).forEach(function(loc){hay.push(loc.location,loc.method);});
     return !q || hay.filter(Boolean).join(' ').toLowerCase().includes(q);
   }).sort(function(a,b){
@@ -3885,6 +3944,10 @@ function renderItems(){
   itemHeading.appendChild(el('h2',{text:it.name||itemName(selectedItemId)}));
   itemHeading.appendChild(el('span',{class:'dex-muted',style:'font-size:14px;font-weight:700;',text:'#'+Number(selectedItemId)}));
   head.appendChild(itemHeading);
+  if(it.pocket||Number.isInteger(it.price)){
+    var meta=[it.pocket,Number.isInteger(it.price)?(it.price>0?'Base price: ₽'+it.price.toLocaleString():'No purchase price listed'):null].filter(Boolean);
+    head.appendChild(el('div',{class:'dex-muted',style:'margin-bottom:8px;',text:meta.join(' · ')}));
+  }
   head.appendChild(el('div',{class:it.description?'item-description':'dex-muted',text:it.description||'Description unavailable.'}));
   detail.appendChild(head);
   var locations=el('section',{class:'dex-card'});
@@ -4520,6 +4583,7 @@ function renderRomImportReport(result){
     node.appendChild(details);
   }
   if(result.source!=='embedded-manifest')node.appendChild(el('div',{style:'margin-top:6px;',text:result.source==='github-reference-index'?'This source index is for reference browsing only. Select the matching ROM to inspect or edit its save.':classic?'Gen 1–2 ROMs use different species IDs, compressed artwork, maps and save formats. A validated source-matched pack is needed for complete custom data; save editing is disabled.':'Added species, items, moves and abilities are included only when their ROM tables can be validated. Unindexed encounter maps may show group/number IDs; Only validated tables are shown. Map names, trainer locations and special encounters may need a source-matched index.'}));
+  if(result.trainerPortraits)node.appendChild(el('div',{text:'Recovered '+result.trainerPortraits.count+' unique trainer battle portraits from this ROM.'}));
   (result.warnings||[]).forEach(function(w){node.appendChild(el('div',{style:'margin-top:5px;',text:'Note: '+w}));});
 }
 async function handleGbaRomFile(file){
