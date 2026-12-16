@@ -1691,7 +1691,7 @@ var ROUTE_DATA = [];
 var selectedRouteId = null;
 var selectedDexSpeciesId = null;
 var TRAINER_DATA = [];
-var selectedTrainerConstant = null;
+var selectedTrainerConstant = null, selectedTrainerRoster = 1;
 var ITEM_DETAILS = {};
 var selectedItemId = null;
 var MOVE_DETAILS = {};
@@ -3124,7 +3124,7 @@ function dexLocationsForSpecies(speciesId){
           location:area.name,
           method:method.name,
           level:slot.minLevel === slot.maxLevel ? 'Lv' + slot.minLevel : 'Lv' + slot.minLevel + '–' + slot.maxLevel,
-          chance:slot.chance === undefined ? (method.type === 'gift' ? 'Gift' : 'Stationary') : String(slot.chance) + '%'
+          chance:slot.chance == null ? (method.type === 'gift' ? 'Gift' : method.type === 'static' ? 'Stationary' : 'Odds not verified') : String(slot.chance) + '%'
         });
       });
     });
@@ -3636,26 +3636,29 @@ function renderPokedexDetail(allSpecies, id, detail){
   grid.appendChild(evolutions);
 
   var movepool=el('section',{class:'dex-card full'});
-  var learnable=(species.learnableMoves||[]).map(function(moveId){
+  var levelMoves=Array.isArray(species.levelUpMoves)?species.levelUpMoves:null;
+  var learnable=levelMoves?levelMoves.map(function(move){
+    return {id:move.move,name:moveName(move.move),level:move.level};
+  }):(species.learnableMoves||[]).map(function(moveId){
     return {id:Number(moveId),name:moveName(Number(moveId))};
   }).filter(function(move){return move.id>0;}).sort(function(a,b){return a.name.localeCompare(b.name);});
-  movepool.appendChild(el('h4',{text:'Movepool'+(learnable.length?' · '+learnable.length+' moves':'')}));
+  movepool.appendChild(el('h4',{text:(levelMoves?'Level-up moves':'Movepool')+(learnable.length?' · '+learnable.length+' moves':'')}));
   if(learnable.length){
     var moveGrid=el('div',{class:'dex-movepool'});
     learnable.forEach(function(move){
-      var chip=el('button',{class:'dex-move-chip',text:move.name});
+      var chip=el('button',{class:'dex-move-chip',text:move.name+(move.level!=null?' · '+(move.level===0?'Evolution':'Lv '+move.level):'')});
       chip.addEventListener('click',function(){selectedMoveReferenceId=move.id;setMainTab('moves');});
       moveGrid.appendChild(chip);
     });
     movepool.appendChild(moveGrid);
   }else{
-    movepool.appendChild(el('div',{class:'dex-muted',text:'No learnable-move data is available for this species in the currently loaded Brisk data.'}));
+    movepool.appendChild(el('div',{class:'dex-muted',text:'No learnable-move data is available for this species in the loaded game data.'}));
   }
   grid.appendChild(movepool);
 
   var dexEntryCard=el('section',{class:'dex-card full'});
   dexEntryCard.appendChild(el('h4',{text:'Pokédex Entry'}));
-  dexEntryCard.appendChild(el('div',{class:species.pokedexEntry?'':'dex-muted',text:species.pokedexEntry || 'No Pokédex description is present in the currently loaded Brisk data. Re-run the Brisk data extractor to populate it.'}));
+  dexEntryCard.appendChild(el('div',{class:species.pokedexEntry?'':'dex-muted',text:species.pokedexEntry || 'No Pokédex description is present in the loaded game data. Re-run the Brisk data extractor to populate it.'}));
   grid.appendChild(dexEntryCard);
 
   var locations=el('section',{class:'dex-card full'});
@@ -3731,7 +3734,7 @@ function renderTrainerTeams(){
     list.appendChild(el('div',{class:'route-empty',text:'No trainers match these filters.'}));
     return;
   }
-  if(!filtered.some(function(t){return t.constant===selectedTrainerConstant;})) selectedTrainerConstant=filtered[0].constant;
+  if(!filtered.some(function(t){return t.constant===selectedTrainerConstant;})){selectedTrainerConstant=filtered[0].constant;selectedTrainerRoster=1;}
   filtered.forEach(function(t){
     var btn=el('button',{class:'trainer-entry'+(t.constant===selectedTrainerConstant?' active':'')});
     if(t.portrait){
@@ -3743,7 +3746,7 @@ function renderTrainerTeams(){
     left.appendChild(el('small',{text:t.class||'Pkmn Trainer'}));
     btn.appendChild(left);
     btn.appendChild(el('span',{class:'trainer-entry-count',text:(t.party||[]).length+' mon'}));
-    btn.addEventListener('click',function(){selectedTrainerConstant=t.constant;renderTrainerTeams();});
+    btn.addEventListener('click',function(){selectedTrainerConstant=t.constant;selectedTrainerRoster=1;renderTrainerTeams();});
     list.appendChild(btn);
   });
   var t=filtered.find(function(x){return x.constant===selectedTrainerConstant;});
@@ -3772,13 +3775,29 @@ function renderTrainerTeams(){
       locationCard.appendChild(row);
     });
   }else{
-    locationCard.appendChild(el('div',{class:'dex-muted',text:'No encounter map is present in the currently loaded trainer data. Re-run the Brisk data extractor to populate trainer locations.'}));
+    locationCard.appendChild(el('div',{class:'dex-muted',text:'No location could be verified for this trainer.'}));
   }
   detail.appendChild(locationCard);
 
+  var roster=t.party||[];
+  if(Array.isArray(t.compiledVariants)&&t.compiledVariants.length){
+    var rosterLabel=el('label',{text:'Compiled roster '});
+    var rosterSelect=el('select',{'aria-label':'Compiled trainer roster'});
+    rosterSelect.appendChild(el('option',{value:'1',text:'Roster 1'}));
+    t.compiledVariants.forEach(function(variant){
+      rosterSelect.appendChild(el('option',{value:String(variant.ordinal),text:'Roster '+variant.ordinal}));
+    });
+    var selected=t.compiledVariants.find(function(variant){return variant.ordinal===selectedTrainerRoster;});
+    if(selected)roster=selected.party;
+    rosterSelect.value=selected?String(selected.ordinal):'1';
+    rosterSelect.addEventListener('change',function(){selectedTrainerRoster=Number(rosterSelect.value);renderTrainerTeams();});
+    rosterLabel.appendChild(rosterSelect);
+    detail.appendChild(rosterLabel);
+    detail.appendChild(el('p',{class:'dex-muted',text:'The ROM does not verify when each roster is used.'}));
+  }
   var team=el('div',{class:'trainer-team-grid'});
-  (t.party||[]).forEach(function(m){
-    var sid=trainerSpeciesId(m.species), card=el('article',{class:'trainer-mon'});
+  roster.forEach(function(m){
+    var sid=Number(m.speciesId)||trainerSpeciesId(m.species), card=el('article',{class:'trainer-mon'});
     if(sid) applyTypeStyle(card,sid);
     var mh=el('div',{class:'trainer-mon-head'});
     mh.appendChild(sid?makeIconEl({species:sid,isShiny:String((m.fields||{}).Shiny||'').toLowerCase()==='yes'},'encounter-icon'):el('span',{class:'encounter-icon'}));
@@ -3792,7 +3811,7 @@ function renderTrainerTeams(){
     var speciesData=sid ? (dexSpeciesData()[String(sid)]||{}) : {};
     var explicitAbility=(m.fields||{}).Ability;
     var defaultAbilities=(speciesData.abilities||[]).filter(Boolean);
-    var abilityText=explicitAbility || defaultAbilities[0] || '';
+    var abilityText=explicitAbility || (!t.trainerId&&defaultAbilities[0]) || '';
     if(abilityText){
       fields.appendChild(el('span',{class:'k',text:'Ability'}));
       fields.appendChild(el('span',{text:abilityText}));
@@ -3996,7 +4015,7 @@ function renderMoves(){
   if(move.type){
     var typeRow=makeTypePills([move.type],true); if(typeRow) hero.appendChild(typeRow);
   }
-  hero.appendChild(el('div',{class:move.description?'reference-description':'dex-muted',text:move.description||'No move description is present in the currently loaded Brisk data.'}));
+  hero.appendChild(el('div',{class:move.description?'reference-description':'dex-muted',text:move.description||'No move description is present in the loaded game data.'}));
   detail.appendChild(hero);
 
   var stats=el('section',{class:'reference-stats'});
@@ -4028,7 +4047,7 @@ function renderMoves(){
     var grid=el('div',{class:'reference-users'});
     learners.forEach(function(speciesId){grid.appendChild(referenceSpeciesCard(speciesId));});
     users.appendChild(grid);
-  }else users.appendChild(el('div',{class:'dex-muted',text:'No Brisk species is listed as learning this move.'}));
+  }else users.appendChild(el('div',{class:'dex-muted',text:'No species is listed as learning this move.'}));
   detail.appendChild(users);
 }
 
@@ -4070,7 +4089,7 @@ function renderAbilities(){
   var ability=all[String(selectedAbilityReferenceId)]||{};
   var hero=el('section',{class:'reference-hero'});
   hero.appendChild(el('h2',{text:ability.name||('Ability #'+selectedAbilityReferenceId)}));
-  hero.appendChild(el('div',{class:ability.description?'reference-description':'dex-muted',text:ability.description||'No ability description is present in the currently loaded Brisk data.'}));
+  hero.appendChild(el('div',{class:ability.description?'reference-description':'dex-muted',text:ability.description||'No ability description is present in the loaded game data.'}));
   detail.appendChild(hero);
 
   if((ability.flags||[]).length){
@@ -4474,7 +4493,7 @@ function applyRomReferenceData(data){
   ROUTE_DATA=Array.isArray(data.routeEncounters)?data.routeEncounters:[];
   if(Number.isInteger(data.shinyOdds)&&data.shinyOdds>0)GAME_SHINY_ODDS=data.shinyOdds;
   MOVE_LEARNERS_INDEX=null;ABILITY_USERS_INDEX=null;
-  selectedRouteId=null;selectedTrainerConstant=null;
+  selectedRouteId=null;selectedTrainerConstant=null;selectedTrainerRoster=1;
   rebuildNameData();refreshBoxLevels();updateDataStatus();
 }
 var currentRomReport=null;
@@ -4500,7 +4519,7 @@ function renderRomImportReport(result){
     });
     node.appendChild(details);
   }
-  if(result.source!=='embedded-manifest')node.appendChild(el('div',{style:'margin-top:6px;',text:result.source==='github-reference-index'?'This source index is for reference browsing only. Select the matching ROM to inspect or edit its save.':classic?'Gen 1–2 ROMs use different species IDs, compressed artwork, maps and save formats. A validated source-matched pack is needed for complete custom data; save editing is disabled.':'Added species, items, moves and abilities are included only when their ROM tables can be validated. Unindexed encounter maps may show group/number IDs; full custom routes, map names, trainer teams and special encounters require a source-matched index.'}));
+  if(result.source!=='embedded-manifest')node.appendChild(el('div',{style:'margin-top:6px;',text:result.source==='github-reference-index'?'This source index is for reference browsing only. Select the matching ROM to inspect or edit its save.':classic?'Gen 1–2 ROMs use different species IDs, compressed artwork, maps and save formats. A validated source-matched pack is needed for complete custom data; save editing is disabled.':'Added species, items, moves and abilities are included only when their ROM tables can be validated. Unindexed encounter maps may show group/number IDs; Only validated tables are shown. Map names, trainer locations and special encounters may need a source-matched index.'}));
   (result.warnings||[]).forEach(function(w){node.appendChild(el('div',{style:'margin-top:5px;',text:'Note: '+w}));});
 }
 async function handleGbaRomFile(file){

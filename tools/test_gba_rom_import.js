@@ -55,6 +55,23 @@ assert.strictEqual(replacedScan.data.species['2'].name,'Mistwing');
 assert.strictEqual(replacedScan.counts.species,28);
 assert(replacedScan.warnings.some(w=>w.includes('nonstandard SpeciesInfo')));
 
+// A shifted expansion type enum is determined from several recognizable
+// entries; modified species still get their actual compiled type bytes.
+for(const modern of [false,true]){
+  const types=baseRom(),start=0x10000,stride=200;
+  for(const [id,name,t] of [[4,'Charmander',10],[7,'Squirtle',11],[25,'Pikachu',13],[63,'Abra',14],[74,'Geodude',5]]){
+    let p=start+id*stride;
+    [45,49,49,45,65,65,t+Number(modern),t+Number(modern)].forEach((v,k)=>types[p+k]=v);
+    writeGba(types,p+48,name);
+  }
+  for(let id=1;id<=3;id++){types[start+id*stride+6]=12+Number(modern);types[start+id*stride+7]=3+Number(modern);}
+  types[start+5*stride+6]=types[start+5*stride+7]=16+Number(modern);
+  const imported=R.importRom(types);
+  assert.deepStrictEqual(imported.data.species['1'].types,['Grass','Poison']);
+  assert.deepStrictEqual(imported.data.species['4'].types,['Fire']);
+  assert.deepStrictEqual(imported.data.species['5'].types,['Dragon']);
+}
+assert(!replacedScan.data.species['1'].types,'Unverified numeric type layout must not become a guessed typing');
 // A non-indexed Emerald-family ROM must recover additional species, alternate
 // expansion item IDs, and validated compiled wild encounters when available.
 const custom=baseRom();
@@ -122,6 +139,45 @@ assert.strictEqual(timedScan.counts.routes,9,'Four-period encounter headers shou
 assert.strictEqual(timedScan.data.routeEncounters[0].methods.length,4);
 assert.strictEqual(timedScan.data.routeEncounters[0].methods[0].slots.length,24);
 assert.strictEqual(timedScan.data.routeEncounters[0].methods[0].name,'Morning · Walking');
+
+// Some forks keep the 84-byte layout but compile only the default
+// period. Genuine complete runs carry a full terminator and independently
+// linked encounter info/slot pairs.
+const defaultTimed=baseRom();
+const defaultHeaders=0x68000;
+let ordinal=0;
+for(let j=0;j<9;j++){
+  const map=j>=5?j-1:j; // row 5 is a second table for map 4
+  const row=defaultHeaders+j*84;
+  defaultTimed.fill(0,row,row+84);
+  defaultTimed[row]=6;defaultTimed[row+1]=map;
+  for(const [field,n] of [[0,25],[1,12]]){
+    const info=0x70000+ordinal++*128,slots=info+8;
+    defaultTimed.fill(0,info,info+128);
+    defaultTimed[info]=15;
+    put32(defaultTimed,info+4,0x08000000+slots);
+    for(let k=0;k<n;k++){
+      defaultTimed[slots+k*4]=7;
+      defaultTimed[slots+k*4+1]=14;
+      put16(defaultTimed,slots+k*4+2,k===4?0:k+1);
+    }
+    put32(defaultTimed,row+4+field*4,0x08000000+info);
+  }
+}
+const sentinelAt=defaultHeaders+9*84;
+defaultTimed.fill(0,sentinelAt,sentinelAt+84);
+put16(defaultTimed,sentinelAt,0xffff);
+const defaultWarnings=[], defaultScan=R.scanWildEncounters(defaultTimed,1000,defaultWarnings);
+assert.strictEqual(defaultScan.count,8);
+assert(defaultWarnings.some(w=>w.includes('1 alternate encounter tables')));
+assert.deepStrictEqual(defaultScan.areas[0].methods.map(m=>m.slots.length),[24,11]);
+assert.strictEqual(defaultScan.areas[0].methods[0].slots.at(-1).slot,25);
+assert.strictEqual(defaultScan.areas[0].methods[1].slots.at(-1).slot,12);
+assert(!defaultScan.areas[0].methods[0].slots.some(s=>s.slot===5));
+assert(defaultScan.areas[4].methods.some(m=>m.variantIndex===1));
+assert(defaultScan.areas[0].methods[0].name.includes('Default'));
+put32(defaultTimed,sentinelAt+8,0x08070000);
+assert.strictEqual(R.scanTimedWildEncounters(defaultTimed,1000,[]).count,0);
 
 const noWild=R.importRom(baseRom());
 assert.strictEqual(noWild.counts.routes,0,'Unverified encounters must not be fabricated');
