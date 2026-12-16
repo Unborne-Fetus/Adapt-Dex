@@ -16,6 +16,7 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.provider.OpenableColumns;
 import android.util.Base64;
+import android.util.AtomicFile;
 import android.database.Cursor;
 
 import androidx.activity.result.ActivityResult;
@@ -29,6 +30,11 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.IOException;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
@@ -64,18 +70,41 @@ public class SaveFilePickerPlugin extends Plugin {
         try {
             Uri uri = Uri.parse(call.getString("uri"));
             byte[] data = Base64.decode(call.getString("data"), Base64.DEFAULT);
-            if (data.length < 114688) throw new Exception("Save file is incomplete");
-            // Keep a recovery copy before changing the document.
-            try (InputStream input = getContext().getContentResolver().openInputStream(uri);
-                 OutputStream backup = new java.io.FileOutputStream(new java.io.File(getContext().getFilesDir(), "briskdex-save.backup.sav"))) {
-                if (input == null) throw new Exception("Could not back up save file");
-                byte[] buffer = new byte[16384]; int count;
-                while ((count = input.read(buffer)) != -1) backup.write(buffer, 0, count);
-            }
-            try (OutputStream output = getContext().getContentResolver().openOutputStream(uri, "wt")) {
-                if (output == null) throw new Exception("This file provider does not allow writing");
-                output.write(data); output.flush();
-            }
+            if (!"content".equals(uri.getScheme())) throw new IOException("Expected an Android document URI");
+            final android.content.ContentResolver resolver = getContext().getContentResolver();
+            byte[] uriHash = MessageDigest.getInstance("SHA-256").digest(uri.toString().getBytes(StandardCharsets.UTF_8));
+            StringBuilder key = new StringBuilder();
+            for (byte value : uriHash) key.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
+            final File backupFile = new File(getContext().getFilesDir(), "adapt-save-" + key + ".bak");
+            final File pendingFile = new File(getContext().getFilesDir(), "adapt-save-" + key + ".pending");
+            final AtomicFile pending = new AtomicFile(pendingFile);
+            SaveDocumentWriter.replace(new SaveDocumentWriter.Document() {
+                public InputStream read() throws IOException { return resolver.openInputStream(uri); }
+                public OutputStream truncate() throws IOException { return resolver.openOutputStream(uri, "wt"); }
+            }, data, new SaveDocumentWriter.Backup() {
+                public void store(byte[] original) throws IOException {
+                    if (pendingFile.exists()) throw new IOException("A previous backup is pending; use Save As to avoid overwriting it");
+                    FileOutputStream output = pending.startWrite();
+                    try {
+                        output.write(original);
+                        output.getFD().sync();
+                        pending.finishWrite(output);
+                        if (!pendingFile.isFile() || pendingFile.length() != original.length)
+                            throw new IOException("Could not verify that the recovery copy was stored");
+                    } catch (IOException | RuntimeException error) {
+                        pending.failWrite(output);
+                        throw error;
+                    }
+                }
+
+                public void finish() throws IOException {
+                    try {
+                        android.system.Os.rename(pendingFile.getAbsolutePath(), backupFile.getAbsolutePath());
+                    } catch (android.system.ErrnoException error) {
+                        throw new IOException("The file was verified, but the recovery copy is still pending", error);
+                    }
+                }
+            });
             JSObject result = new JSObject(); result.put("ok", true); call.resolve(result);
         } catch (Exception error) {call.reject("Could not save file: " + error.getMessage());}
     }
@@ -231,6 +260,7 @@ public class MainActivity extends BridgeActivity {
 `;
 
 await fs.writeFile(path.join(javaDir, 'SaveFilePickerPlugin.java'), plugin);
+await fs.copyFile(new URL('./android/SaveDocumentWriter.java', import.meta.url), path.join(javaDir, 'SaveDocumentWriter.java'));
 await fs.writeFile(path.join(javaDir, 'MainActivity.java'), activity);
 console.log('Installed native Android save-file picker.');
 

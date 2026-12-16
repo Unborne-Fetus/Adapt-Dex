@@ -71,6 +71,7 @@ jobs:
       - run: npx cap add android
       - run: node tools/patch_android.mjs
       - run: npx cap sync android
+      - run: node tools/test_android_save_write.mjs
       - name: Build APK
         run: |
           chmod +x android/gradlew
