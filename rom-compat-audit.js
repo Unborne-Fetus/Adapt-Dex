@@ -15,15 +15,20 @@ function coverage(rom){
       count:total==null?0:total,source:source||'not identified',notes:notes||''};
   }
   var species=count(data.species),items=count(data.items),moves=count(data.moves),abilities=count(data.abilities);
-  var trainers=Array.isArray(data.trainerTeams)?data.trainerTeams.length:0,encounters=Array.isArray(data.routeEncounters)?data.routeEncounters.length:0,maps=Array.isArray(data.mapCatalog)?data.mapCatalog.length:0;
+  var trainers=Array.isArray(data.trainerTeams)?data.trainerTeams.filter(function(t){return t&&t.constant!=='TRAINER_NONE';}).length:0,encounters=Array.isArray(data.routeEncounters)?data.routeEncounters.length:0,maps=Array.isArray(data.mapCatalog)?data.mapCatalog.length:0;
   var normalIcons=new Set(Object.keys(rom&&rom.icons||{}).concat(Object.keys(rom&&rom.iconUrls||{}))).size;
   var shinies=count(rom&&rom.shinyIconUrls);
   record('species','Pokémon and Fakémon',species>0,species,indexed?'source-indexed species':'identified ROM species','Base stats and forms depend on the table layout.');
   record('moves','Moves',moves>0,moves,indexed?'source-indexed moves':'ROM move names',indexed?'Move details from source':'Descriptions and effects may be incomplete.');
   record('abilities','Abilities',abilities>0,abilities,indexed?'source-indexed abilities':'ROM ability names','Effects may need the source index.');
   record('items','Items',items>0,items,indexed?'source-indexed items':count(data.itemDetails)?'compiled item records':'ROM item names',indexed?'Item metadata from source':'Pockets, descriptions and availability may be missing.');
+  var itemIcons=rom&&rom.itemIcons?rom.itemIcons.count:0,itemEntries=Object.values(data.itemDetails||{});
+  var itemLocations=itemEntries.filter(function(item){return (item.locations||[]).length;}).length;
+  record('itemIcons','Item icons',itemIcons>0,itemIcons,'compiled item picture references','Some icons are generated in-game and have no fixed picture pointer.');
+  record('itemLocations','Item locations',itemLocations>0,itemLocations,indexed?'source-indexed item locations':'verified fixed pickups or shops','Dynamic rewards and conditional inventories may not be listed.');
+
   record('wild','Wild encounters',Array.isArray(data.routeEncounters),encounters,indexed?'source-indexed encounters':'validated compiled map groups','Unindexed map names, scripts, probabilities and modified slot structures are not guaranteed.');
-  record('maps','All maps and new routes',Array.isArray(data.mapCatalog),maps,indexed?'source-indexed map catalog':'unavailable','Full custom map names and maps without wild encounters require source-matched data.');
+  record('maps','Map catalog',Array.isArray(data.mapCatalog),maps,indexed?'source-indexed map catalog':maps?'compiled map headers':'unavailable','Map IDs remain distinct when region labels are shared. Dynamic warp targets may be absent.');
   record('trainers','Trainer teams',Array.isArray(data.trainerTeams),trainers,indexed?'source-indexed teams':trainers?'compiled trainer rosters':'unavailable','Dynamic battle teams and difficulty modes may not be statically recoverable.');
   record('icons','Pokémon icons',normalIcons>0,normalIcons,'identified icon tables or indexed artwork','Some custom palettes may be ambiguous.');
   record('shiny','Shiny icon artwork',shinies>0,shinies,indexed?'indexed artwork':'unavailable','Normal palette rendering does not imply shiny art was recovered.');

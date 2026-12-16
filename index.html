@@ -658,6 +658,7 @@ header.top{border-bottom-color:#a17b0d;}
       <span class="launch-file-name" id="launch-rom-name" aria-live="polite">No ROM selected</span>
       <input type="file" id="launch-rom-file" accept=".gb,.gbc,.gba,.bin,application/octet-stream" aria-label="Choose a Generation 1–3 ROM">
     </div>
+    <!-- packaged-source-ui:start -->
     <div class="launch-field github-url-entry">
       <div class="launch-field-head"><strong>Or use a GitHub link</strong><small>Public repositories and files</small></div>
       <label class="launch-github-hint" for="launch-github-url">Paste a GitHub repository, published ROM release, direct .gb/.gbc/.gba file, or compatible JSON reference index.</label>
@@ -667,6 +668,7 @@ header.top{border-bottom-color:#a17b0d;}
       </div>
       <small class="launch-github-hint">Source-only repositories need an Adapt Dex data index. GitHub files are downloaded to your device for local inspection; source indexes do not authorize save editing.</small>
     </div>
+    <!-- packaged-source-ui:end -->
     <div class="launch-field">
       <div class="launch-field-head"><strong>Save file</strong><small>Optional · .sav / .srm</small></div>
       <div class="launch-file-actions">
@@ -2907,6 +2909,12 @@ function renderAll(){
 }
 
 function isRouteArea(area){ return area.mapType === 'MAP_TYPE_ROUTE'||area.mapType === 'MAP_TYPE_OCEAN_ROUTE'; }
+function rawMapKind(map){
+  var types={MAP_TYPE_TOWN:'Town',MAP_TYPE_CITY:'City',MAP_TYPE_ROUTE:'Outdoor route',
+    MAP_TYPE_UNDERGROUND:'Underground',MAP_TYPE_UNDERWATER:'Underwater',
+    MAP_TYPE_OCEAN_ROUTE:'Ocean route',MAP_TYPE_INDOOR:'Indoors',MAP_TYPE_SECRET_BASE:'Secret base'};
+  return types[map.mapType]||'Map';
+}
 function matchesEncounterMethod(method, filter){
   if (filter === 'all') return true;
   if (filter === 'old_rod') return method.type === 'fishing_mons' && method.name === 'Old Rod';
@@ -3046,7 +3054,7 @@ function renderRouteEncounters(){
     methods.forEach(function(method){ method.slots.forEach(function(slot){ speciesCount.add(slot.species); }); });
     var btn = el('button', {class:'route-location' + (area.id === selectedRouteId ? ' active' : '')});
     btn.appendChild(el('span', {text:routeListDisplayName(area.name)}));
-    btn.appendChild(el('small', {text:(area.rawMap&&repeatNames.get(area.name)>1?'Map '+area.rawMap+' · ':'')+speciesCount.size + ' species'}));
+    btn.appendChild(el('small', {text:(area.rawMap&&repeatNames.get(area.name)>1?rawMapKind(area)+' · Map '+area.rawMap+' · ':'')+speciesCount.size + ' species'}));
     btn.addEventListener('click', function(){ selectedRouteId = area.id; renderRouteEncounters(); });
     list.appendChild(btn);
   });
@@ -3054,7 +3062,10 @@ function renderRouteEncounters(){
   var selected = filtered.find(function(area){ return area.id === selectedRouteId; });
   detail.innerHTML = '';
   detail.appendChild(el('h2', {text:selected.name}));
-  detail.appendChild(el('div', {class:'route-subtitle', text:(isRouteArea(selected) ? 'Route' : 'Area') + ' · '+(currentRomReport?'Imported ROM':'selected game')+' wild encounters'+(selected.rawMap?' · Map '+selected.rawMap:'')}));
+  detail.appendChild(el('div', {class:'route-subtitle', text:(selected.rawMap?rawMapKind(selected):isRouteArea(selected)?'Route':'Area') + ' · '+(currentRomReport?'Imported ROM':'selected game')+' wild encounters'+(selected.rawMap?' · Map '+selected.rawMap:'')}));
+  if(selected.rawMap&&selected.methods.some(function(method){return method.variantIndex;})){
+    detail.appendChild(el('p',{class:'dex-muted',text:'The ROM contains alternate tables here. When they become active has not been verified.'}));
+  }
   selected.methods.filter(function(method){ return matchesEncounterMethod(method, methodFilter); }).forEach(function(method){
     var card = el('section', {class:'encounter-card'});
     var heading = el('div', {class:'encounter-heading'});
@@ -3064,15 +3075,30 @@ function renderRouteEncounters(){
       if(cleanSourceArea && cleanSourceArea!==selected.name) methodHeading += ' · ' + cleanSourceArea;
     }
     heading.appendChild(el('h4', {text:methodHeading}));
-    var methodNote = method.type === 'static' ? 'Stationary encounter' : method.type === 'gift' ? 'Gift Pokémon' : method.encounterRate + '% encounter rate';
+    var methodNote = method.type === 'static' ? 'Stationary encounter' : method.type === 'gift' ? 'Gift Pokémon' :
+      selected.rawMap?'Compiled rate parameter: '+method.encounterRate+' (not a percentage)':method.encounterRate + '% encounter rate';
     heading.appendChild(el('span', {text:methodNote}));
     card.appendChild(heading);
     var table = el('table', {class:'encounter-table'});
+    var rawSlots=selected.rawMap&&method.type!=='static'&&method.type!=='gift'&&
+      method.slots.every(function(slot){return slot.chance==null;});
+    var visibleSlots=method.slots;
+    if(rawSlots){
+      // Many compiled slots intentionally repeat a species. Combine only
+      // identical species/level rows and show slot counts, not guessed odds.
+      var buckets=new Map();
+      method.slots.forEach(function(slot){
+        var key=[slot.species,slot.minLevel,slot.maxLevel].join(':');
+        if(!buckets.has(key))buckets.set(key,Object.assign({},slot,{slotCount:0}));
+        buckets.get(key).slotCount++;
+      });
+      visibleSlots=Array.from(buckets.values());
+    }
     var thead = document.createElement('thead'), headRow = document.createElement('tr');
-    ['Pokémon','Level',method.type === 'static' ? 'Encounter' : method.type === 'gift' ? 'Obtained as' : 'Slot odds'].forEach(function(label){ headRow.appendChild(el('th', {text:label})); });
+    ['Pokémon','Level',rawSlots?'Compiled slots':method.type === 'static' ? 'Encounter' : method.type === 'gift' ? 'Obtained as' : 'Slot odds'].forEach(function(label){ headRow.appendChild(el('th', {text:label})); });
     thead.appendChild(headRow); table.appendChild(thead);
     var tbody = document.createElement('tbody');
-    method.slots.forEach(function(slot){
+    visibleSlots.forEach(function(slot){
       var row = el('tr', {class:'encounter-row'});
       applyTypeStyle(row, slot.species);
       var speciesCell = document.createElement('td');
@@ -3088,10 +3114,12 @@ function renderRouteEncounters(){
       speciesCell.appendChild(speciesLabel);
       row.appendChild(speciesCell);
       row.appendChild(el('td', {class:'encounter-level', text:slot.minLevel === slot.maxLevel ? 'Lv' + slot.minLevel : 'Lv' + slot.minLevel + '–' + slot.maxLevel}));
-      row.appendChild(el('td', {text:slot.chance === undefined ? (method.type === 'gift' ? 'Gift' : method.type === 'static' ? 'Stationary' : 'Unknown') : String(slot.chance) + '%'}));
+      row.appendChild(el('td', {text:rawSlots?slot.slotCount+(slot.slotCount===1?' slot':' slots'):slot.chance == null ? (method.type === 'gift' ? 'Gift' : method.type === 'static' ? 'Stationary' : 'Unknown') : String(slot.chance) + '%'}));
       tbody.appendChild(row);
     });
-    table.appendChild(tbody); card.appendChild(table); detail.appendChild(card);
+    table.appendChild(tbody); card.appendChild(table);
+    if(rawSlots)card.appendChild(el('small',{class:'dex-muted',text:'Slot counts are not percentages. The game can weight slots differently.'}));
+    detail.appendChild(card);
   });
 }
 
@@ -3902,6 +3930,28 @@ function renderTrainerTeams(){
   detail.appendChild(team);
 }
 
+var itemIconObserver=null,itemIconCache=new Map(),itemIconSource=null;
+function rawItemIconSource(){
+  return currentRomReport&&currentRomReport.data===ROM_ACTIVE_DATA&&currentRomReport.itemIcons;
+}
+function rawItemIconUrl(source,id){
+  if(source!==itemIconSource){itemIconCache.clear();itemIconSource=source;}
+  if(!source)return null;
+  id=Number(id);
+  if(itemIconCache.has(id))return itemIconCache.get(id);
+  var pixels=source.get(id),url=null;
+  if(pixels){
+    var canvas=document.createElement('canvas');canvas.width=24;canvas.height=24;
+    var ctx=canvas.getContext('2d');
+    if(ctx){
+      var frame=ctx.createImageData(24,24);frame.data.set(pixels);ctx.putImageData(frame,0,0);
+      url=canvas.toDataURL('image/png');
+    }
+  }
+  if(itemIconCache.size>=96)itemIconCache.delete(itemIconCache.keys().next().value);
+  itemIconCache.set(id,url);
+  return url;
+}
 function renderItems(){
   var list=document.getElementById('item-list'), detail=document.getElementById('item-detail');
   if(!list||!detail) return;
@@ -3920,14 +3970,30 @@ function renderItems(){
     return String((all[a]||{}).name||'').localeCompare(String((all[b]||{}).name||'')) || Number(a)-Number(b);
   });
   document.getElementById('item-count').textContent=ids.length+' of '+Object.keys(all).length+' items';
+  if(itemIconObserver)itemIconObserver.disconnect();
+  var source=rawItemIconSource();
+  if(source!==itemIconSource){itemIconCache.clear();itemIconSource=source;}
+  itemIconObserver=source&&typeof IntersectionObserver==='function'?new IntersectionObserver(function(entries,observer){
+    entries.forEach(function(entry){
+      if(!entry.isIntersecting)return;
+      var img=entry.target;observer.unobserve(img);
+      if(!img.isConnected||source!==rawItemIconSource())return;
+      var url=rawItemIconUrl(source,img.dataset.rawItemId);
+      if(url)img.src=url;
+      else img.parentNode.remove();
+    });
+  },{rootMargin:'96px'}):null;
   list.innerHTML=''; detail.innerHTML='';
   if(!ids.length){list.appendChild(el('div',{class:'route-empty',text:Object.keys(all).length?'No items match this search.':'No item data is loaded.'}));return;}
   if(!ids.includes(String(selectedItemId))) selectedItemId=Number(ids[0]);
   appendChunkedButtons(list, ids, function(id){
     var it=all[id]||{}, btn=el('button',{class:'item-entry'+(Number(id)===Number(selectedItemId)?' active':'')});
-    if(it.icon){
+    if(it.icon||(itemIconObserver&&source.has(id))){
       var shell=el('span',{class:'asset-icon-shell',style:'width:40px;height:40px;'});
-      var icon=el('img',{src:it.icon,alt:'',style:'width:40px;height:40px;'}); icon.loading='lazy'; icon.decoding='async'; shell.appendChild(icon); btn.appendChild(shell);
+      var icon=el('img',{alt:'',style:'width:40px;height:40px;'}); icon.loading='lazy'; icon.decoding='async';
+      shell.appendChild(icon);btn.appendChild(shell);
+      if(it.icon)icon.src=it.icon;
+      else{icon.dataset.rawItemId=id;itemIconObserver.observe(icon);}
     }
     var itemNameRow=el('strong',{style:'display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;'});
     itemNameRow.appendChild(el('span',{text:it.name||itemName(Number(id))}));
@@ -3939,7 +4005,8 @@ function renderItems(){
   }, (IS_ANDROID || IS_IOS) ? 100 : ids.length);
   var it=all[String(selectedItemId)]||{};
   var head=el('section',{class:'item-detail-head'});
-  if(it.icon){ var heroShell=el('span',{class:'asset-icon-shell',style:'width:80px;height:80px;float:right;margin-left:18px;'}); var heroIcon=el('img',{src:it.icon,alt:(it.name||'Item')+' icon',style:'width:80px;height:80px;'}); heroIcon.decoding='async'; heroShell.appendChild(heroIcon); head.appendChild(heroShell); }
+  var detailIcon=it.icon||rawItemIconUrl(source,selectedItemId);
+  if(detailIcon){ var heroShell=el('span',{class:'asset-icon-shell',style:'width:80px;height:80px;float:right;margin-left:18px;'}); var heroIcon=el('img',{src:detailIcon,alt:(it.name||'Item')+' icon',style:'width:80px;height:80px;'}); heroIcon.decoding='async'; heroShell.appendChild(heroIcon); head.appendChild(heroShell); }
   var itemHeading=el('div',{style:'display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;'});
   itemHeading.appendChild(el('h2',{text:it.name||itemName(selectedItemId)}));
   itemHeading.appendChild(el('span',{class:'dex-muted',style:'font-size:14px;font-weight:700;',text:'#'+Number(selectedItemId)}));
@@ -4582,7 +4649,7 @@ function renderRomImportReport(result){
     });
     node.appendChild(details);
   }
-  if(result.source!=='embedded-manifest')node.appendChild(el('div',{style:'margin-top:6px;',text:result.source==='github-reference-index'?'This source index is for reference browsing only. Select the matching ROM to inspect or edit its save.':classic?'Gen 1–2 ROMs use different species IDs, compressed artwork, maps and save formats. A validated source-matched pack is needed for complete custom data; save editing is disabled.':'Added species, items, moves and abilities are included only when their ROM tables can be validated. Unindexed encounter maps may show group/number IDs; Only validated tables are shown. Map names, trainer locations and special encounters may need a source-matched index.'}));
+  if(result.source!=='embedded-manifest')node.appendChild(el('div',{style:'margin-top:6px;',text:result.source==='github-reference-index'?'This source index is for reference browsing only. Select the matching ROM to inspect or edit its save.':classic?'Gen 1–2 ROMs use different species IDs, compressed artwork, maps and save formats. A validated source-matched pack is needed for complete custom data; save editing is disabled.':'This ROM was decoded locally. Missing data is left unverified. Region labels can be shared by several maps; use the map ID to distinguish them.'}));
   if(result.trainerPortraits)node.appendChild(el('div',{text:'Recovered '+result.trainerPortraits.count+' unique trainer battle portraits from this ROM.'}));
   (result.warnings||[]).forEach(function(w){node.appendChild(el('div',{style:'margin-top:5px;',text:'Note: '+w}));});
 }
@@ -5081,8 +5148,8 @@ document.getElementById('launch-rom-file').addEventListener('change',function(e)
   updateCompatLaunchChoices();
   e.target.value='';
 });
-document.getElementById('launch-load-github').addEventListener('click',loadCompatGithubLink);
-document.getElementById('launch-github-url').addEventListener('keydown',function(e){
+document.getElementById('launch-load-github')?.addEventListener('click',loadCompatGithubLink);
+document.getElementById('launch-github-url')?.addEventListener('keydown',function(e){
   if(e.key==='Enter'){e.preventDefault();e.stopPropagation();loadCompatGithubLink();}
 });
 document.getElementById('launch-choose-save').addEventListener('click',openCompatLaunchSave);

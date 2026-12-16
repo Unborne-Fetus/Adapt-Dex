@@ -768,6 +768,111 @@ function tilesToRgba(tiles,palette,width,height){
     pixels[idx]=(color&31)*255/31;pixels[idx+1]=((color>>5)&31)*255/31;pixels[idx+2]=((color>>10)&31)*255/31;pixels[idx+3]=c===0?0:255;
   }return pixels;
 }
+// Expansion ItemInfo stores a 3x3 4bpp tile pic and a raw BGR555
+// palette. TMs/HMs select their art and move-type palette in game code,
+// not through these two columns, so an empty record is not a generic disc.
+function readModernItemIcon(b,pic,pal){
+  var at=offset(b,pic,8), palette=offset(b,pal,32);
+  if(at==null||palette==null||at%4||palette%2)return null;
+  for(var i=0;i<16;i++)if(u16(b,palette+i*2)>0x7fff)return null;
+  var tiles=b[at]===0x10?lz77(b,at,288):decodeSmolGba(b,at,288);
+  if(!tiles||tiles.length!==288)return null;
+  var ink=0;
+  for(var packed of tiles){if(packed&15)ink++;if(packed>>>4)ink++;}
+  return ink>=8&&ink<576?tilesToRgba(tiles,b.subarray(palette,palette+32),24,24):null;
+}
+// Extra modern expansion path for machines: the runtime combines a
+// shared TM/HM picture with the compiled move type's palette. Require the
+// machine-to-move table, named TypeInfo records, the reversed contiguous
+// palette/graphics layout and a real paired reference to both pictures.
+function readModernMachineIconPairs(b,items,moves){
+  if(!items||!moves)return null;
+  var machines=[];
+  for(var id of Object.keys(items)){
+    var item=items[id],needle=/^(TM|HM)([0-9]+)$/i.exec(item.name);
+    if(item.pocket==='TMs & HMs'&&item.description&&needle)machines.push({id:+id,kind:needle[1].toUpperCase(),index:+needle[2]});
+  }
+  machines.sort(function(a,c){return a.id-c.id;});
+  if(machines.length<24||machines.length>256||machines[0].index!==1||machines[0].kind!=='TM')return null;
+  for(var i=1;i<machines.length;i++){
+    var last=machines[i-1],next=machines[i];
+    if(next.kind===last.kind?next.index!==last.index+1:last.kind!=='TM'||next.index!==1)return null;
+  }
+  if(machines[machines.length-1].kind!=='HM')return null;
+  var lookup=null,head=machines[0].id;
+  for(var at=4;at+machines.length*4<=b.length;at+=4){
+    if(b[at]!== (head&255)||u16(b,at)!==head||u32(b,at-4)!==0)continue;
+    var matches=machines.every(function(m,k){
+      var move=u16(b,at+4*k+2);
+      return u16(b,at+4*k)===m.id&&!!(move&&moves[move]&&moves[move].type);
+    });
+    if(matches){if(lookup!==null)return null;lookup=at;}
+  }
+  if(lookup===null)return null;
+  var names=['Normal','Fighting','Flying','Poison','Ground','Rock','Bug','Ghost','Steel','Mystery',
+    'Fire','Water','Grass','Electric','Psychic','Ice','Dragon','Dark','Fairy','Stellar'];
+  var types=null,first=encodeGba(names[0]).concat([255]),start=0;
+  while((start=findBytes(b,first,start,b.length))>=0){
+    var base=start++;if(base%4||base+40*names.length>b.length||
+      !names.every(function(n,k){return gbaString(b,base+40*k,9)===(n==='Mystery'?'???':n);}))continue;
+    var pal=new Map(names.map(function(n,k){return [n,u32(b,base+40*k+36)];}));
+    var normal=pal.get('Normal'),normalOff=offset(b,normal,32);
+    var compiledOrder=['Normal','Fire','Water','Electric','Grass','Ice','Fighting','Poison','Ground','Flying',
+      'Psychic','Bug','Rock','Ghost','Dragon','Dark','Steel','Mystery','Fairy'];
+    if(normalOff==null||!compiledOrder.every(function(n,k){return pal.get(n)===normal-32*k;}))continue;
+    if(types)return null;types=pal;
+  }
+  if(!types)return null;
+  var hm=types.get('Normal')+32,hmOff=offset(b,hm,8);
+  if(hmOff==null)return null;
+  // SMOL header lengths mirror the shared decoder. A following aligned
+  // stream is expected because the two declarations are consecutive.
+  var a=u32(b,hmOff),c=u32(b,hmOff+4),mode=a&15;
+  if(mode<1||mode>6)return null;
+  var hasLo=mode>=4,hasSym=mode===2||mode===3||mode>=5;
+  var packed=8+12*(Number(hasLo)+Number(hasSym))+((hasLo||hasSym)?((c>>>6)&8191)*4:0)
+    +(hasSym?0:(a>>>18)*2)+(hasLo?0:c>>>19);
+  var tm=hm+Math.ceil(packed/4)*4;
+  if(!readModernItemIcon(b,hm,types.get('Normal'))||!readModernItemIcon(b,tm,types.get('Normal')))return null;
+  var refs=[];
+  for(var addr of [hm,tm])for(var j=0;j<4;j++)refs.push((addr>>>(j*8))&255);
+  var ref=findBytes(b,refs,0,b.length);
+  if(ref<0||ref%4||findBytes(b,refs,ref+1,b.length)>=0)return null;
+  var result=new Map();
+  for(var k=0;k<machines.length;k++){
+    var m=machines[k],move=moves[u16(b,lookup+4*k+2)],palette=types.get(move.type);
+    if(!palette)return null;
+    result.set(m.id,[m.kind==='TM'?tm:hm,palette]);
+  }
+  return result;
+}
+function createModernItemIconReader(b,base,table,metadata){
+  var pairs=new Map();
+  Object.keys(metadata).forEach(function(id){
+    if(metadata[id].pocket==='TMs & HMs')return;
+    var p=base+Number(id)*table.stride,pic=u32(b,p+36),pal=u32(b,p+40);
+    var at=offset(b,pic,8), colors=offset(b,pal,32);
+    if(at==null||colors==null||at%4||colors%2)return;
+    var head=u32(b,at);
+    if(!((b[at]===0x10&&(head>>>8)===288)||
+      ((head&15)>=1&&(head&15)<=6&&(((head>>>4)&0x3fff)*4)===288)))return;
+    pairs.set(Number(id),[pic,pal]);
+  });
+  var unique=Array.from(new Map(Array.from(pairs.values()).map(function(pair){return [pair.join(':'),pair];})).values());
+  if(unique.length<8)return null;
+  var valid=0,n=Math.min(unique.length,16);
+  for(var i=0;i<n;i++){
+    var pair=unique[Math.floor(i*(unique.length-1)/(n-1))];
+    if(readModernItemIcon(b,pair[0],pair[1]))valid++;
+  }
+  if(valid<Math.ceil(n*.8))return null;
+  return {has:function(id){return pairs.has(Number(id));},get:function(id){
+    var pair=pairs.get(Number(id));
+    return pair?readModernItemIcon(b,pair[0],pair[1]):null;
+  },registerMachines:function(machines){
+    machines.forEach(function(pair,id){if(!pairs.has(id))pairs.set(id,pair);});
+  }};
+}
 function readIcon(b,iconPtr,palettePtr){
   // Most Emerald icons are raw 4bpp, but expanded graphics packs can use
   // LZ77 for either tiles or the palette.
@@ -1066,14 +1171,18 @@ function scanTimedWildEncounters(b,speciesLimit,warnings){
         dayHas=true;
         if(data.adjacent)refs.push(ptr);
         methods.push({
-          name:(day===0?'Default / Morning':dayNames[day])+' · '+kinds[k].name,
+          name:kinds[k].name,
           type:kinds[k].key,encounterRate:data.encounterRate,slots:data.slots,period:day
         });
       }
       if(dayHas)activeDays++;
     }
     if(!activeDays)return null;
-    if(activeDays>1)methods.forEach(function(m){if(m.period===0)m.name=m.name.replace('Default / Morning','Morning');});
+    // Slot zero serves as the all-day roster on uncomplicated ROMs, so
+    // don't label it Morning unless the table actually has other periods.
+    methods.forEach(function(m){
+      if(m.period||activeDays>1)m.name=dayNames[m.period]+' · '+m.name;
+    });
     return {mapGroup:b[at],mapNumber:b[at+1],methods:methods,activeDays:activeDays,refs:refs};
   }
   function sentinel(at){
@@ -1134,7 +1243,7 @@ function scanTimedWildEncounters(b,speciesLimit,warnings){
       });
     }
   }
-  warnings.push('Recovered '+areas.length+' expanded wild-encounter maps (populated time slots only) at ROM offset 0x'+bestAt.toString(16)+'. Map-specific aliases, exact availability and slot chances require a source-matched index.');
+  warnings.push('Recovered '+areas.length+' expanded wild-encounter maps (compiled default or populated time tables) at ROM offset 0x'+bestAt.toString(16)+'. Map-specific aliases, exact availability and slot chances require a source-matched index.');
   if(variantCount)warnings.push('Preserved '+variantCount+' alternate encounter tables separately; their activation rules are unknown.');
   return {areas:areas,count:areas.length};
 }
@@ -1198,7 +1307,7 @@ function addCompiledMapSectionNames(b,areas,warnings,rawTrainerProbe){
     if(valid&&trial.size===areas.length&&uniqueSections.size>=4){
       if(sections)return; // competing roots: keep the ordinary numeric labels
       sections=trial;types=trialTypes;
-      if(rawTrainerProbe){
+      {
         // Extend through the generated root's contiguous group spans. Reject
         // extra roots that overlap a prior group's bound or lack real records.
         for(var g=lastGroup+1;g<100&&at+4*g+4<=limit;g++){
@@ -1273,48 +1382,382 @@ function addCompiledMapSectionNames(b,areas,warnings,rawTrainerProbe){
     named++;
   }
   if(named)warnings.push('Read '+named+' encounter area labels from the ROM’s region map; floors can share a label. Unnamed areas retain their numerical map IDs.');
-  if(topology&&rawTrainerProbe){
-    for(var map of topology)map.name=best[b[map.header+20]];
-    readDirectTrainerLocations(b,topology,rawTrainerProbe.teams,warnings);
+  if(topology){
+    for(var map of topology)map.name=best[b[map.header+20]]||('Map '+map.mapGroup+'.'+map.mapNumber);
+    if(rawTrainerProbe)readDirectTrainerLocations(b,topology,rawTrainerProbe.teams,warnings);
+    return {topology:topology,mapCatalog:makeCompiledMapCatalog(b,topology,mapTypes)};
   }
 }
 
-// Source-confirmed Expansion object templates and modern trainerbattle payload.
-// Never traverse scripts, and never infer encounters from trainer names/classes.
+// Add only links whose destination is in the validated map topology.
+function makeCompiledMapCatalog(b,topology,types){
+  var byId=new Map(),directions=[null,'South','North','West','East','Dive','Emerge'];
+  topology.forEach(function(map){byId.set(map.mapGroup+':'+map.mapNumber,map);});
+  function id(map){return 'Map '+map.mapGroup+'.'+map.mapNumber;}
+  function dest(group,num){
+    var map=byId.get(group+':'+num);
+    return map?(map.name===id(map)?map.name:map.name+' ('+id(map)+')'):null;
+  }
+  return topology.map(function(map){
+    var h=map.header,name=map.name,links=[],warps=[];
+    var conn=offset(b,u32(b,h+12),8),c=conn==null?0:u32(b,conn);
+    if(c>0&&c<=64){
+      var slots=offset(b,u32(b,conn+4),c*12);
+      if(slots!=null)for(var i=0;i<c;i++){
+        var z=slots+i*12,heading=directions[b[z]],label=dest(b[z+8],b[z+9]);
+        if(heading&&label)links.push({direction:heading,map:label});
+      }
+    }
+    var events=offset(b,u32(b,h+4),20),w=events==null?0:b[events+1];
+    if(w>0){
+      var warp=offset(b,u32(b,events+8),w*8);
+      if(warp!=null)for(var j=0;j<w;j++){
+        var z=warp+j*8,label=dest(b[z+7],b[z+6]),number=b[z+5];
+        if(label&&number!==255)warps.push({map:label,warpId:String(number)});
+      }
+    }
+    var type=types[b[h+22]]||'UNKNOWN';
+    return {id:id(map),name:name,section:type.replaceAll('_',' ').toLowerCase(),type:'MAP_TYPE_'+type,
+      mapGroup:map.mapGroup,mapNumber:map.mapNumber,connections:links,warps:warps};
+  });
+}
+
+// A compiled Expansion rematch entry stores five trainer IDs and two map
+// indices. Accept only a Thumb literal-referenced run corroborated by planted
+// matching trainers and verified map identities; the map comes from the ROM
+// row, never from name matching or copying a base trainer's location.
+function findExpansionRematchLocations(b,maps,byId,linked){
+  var mapIndex=new Map(maps.map(function(m){return [m.mapGroup+':'+m.mapNumber,m];}));
+  var MIN=24, MAX=512, used=new Set(), candidates=[];
+  function row(at,stride){
+    if(at<0xc0||at+stride>b.length||(stride===16&&u16(b,at+14)!==0))return null;
+    var group=u16(b,at+10), number=u16(b,at+12), map=mapIndex.get(group+':'+number);
+    if(!map)return null;
+    var ids=[], base=u16(b,at), trainer=byId.get(base);
+    if(!trainer)return null;
+    for(var i=0;i<5;i++){
+      var id=u16(b,at+i*2);
+      if(!id||id===65535)continue;
+      if(!byId.has(id))return null;
+      if(!ids.includes(id))ids.push(id);
+    }
+    var name=trainer.name, names=!!name&&ids.every(function(id){return byId.get(id).name===name;});
+    var observed=linked.get(base), anchors=false;
+    if(observed)for(var place of observed.values()){
+      var original=mapIndex.get(place.mapGroup+':'+place.mapNumber);
+      if(original&&(original===map||(original.name&&map.name&&original.name===map.name&&
+          b[original.header+20]===b[map.header+20]))){anchors=true;break;}
+    }
+    return {base:base,ids:ids,map:map,names:names,anchor:anchors};
+  }
+  for(var pc=0xc0;pc+2<b.length;pc+=2){
+    if(b[pc+1]<0x48||b[pc+1]>0x4f)continue;
+    var start=offset(b,u32(b,((pc+4)&~3)+4*b[pc]),14*MIN);
+    if(start==null||start&1||used.has(start))continue;
+    used.add(start);
+    for(var stride of [14,16]){
+      var a=row(start,stride),z=row(start+stride,stride),c=row(start+2*stride,stride);
+      if(!a||!z||!c||!a.names||!z.names||!c.names||a.ids.length<2)continue;
+      var prev=row(start-stride,stride);if(prev&&prev.names&&prev.ids.length>1)continue;
+      var rows=[], anchors=0, concordant=0, variants=0, visited=new Set(), mapKeys=new Set();
+      for(var i=0;i<MAX;i++){
+        var r=row(start+i*stride,stride);
+        if(!r||visited.has(r.base))break;
+        rows.push(r);visited.add(r.base);mapKeys.add(r.map.mapGroup+':'+r.map.mapNumber);
+        if(r.anchor)anchors++;if(r.names)concordant++;if(r.ids.length>1)variants++;
+      }
+      if(rows.length<MIN||rows.length===MAX||mapKeys.size<6||
+         anchors<rows.length*.65||concordant<rows.length*.9||variants<rows.length*.7)continue;
+      candidates.push({rows:rows,stride:stride});
+      if(candidates.length>1)return null;
+    }
+  }
+  return candidates.length===1?candidates[0]:null;
+}
+
+// Clear-ROM Expansion event script layouts from the public script command
+// table/macros. Walk only anchored, supported bytecode; never search script
+// data for raw opcode/ID pairs or emulate opaque native calls.
 function readDirectTrainerLocations(b,mapHeaders,teams,warnings){
-  var byId=new Map(),found=new Map(),matchedMaps=new Set();
+  var byId=new Map(), found=new Map(), matchedMaps=new Set();
   for(var team of teams)if(team.trainerId>0)byId.set(team.trainerId,team);
-  for(var map of mapHeaders){
-    var events=offset(b,u32(b,map.header+4),20);
-    if(events==null||!b[events]||(events&3))continue;
-    var objects=offset(b,u32(b,events+4),b[events]*24);
-    if(objects==null||(objects&3))continue;
-    for(var i=0;i<b[events];i++){
-      var o=objects+i*24,type=u16(b,o+12),local=b[o];
-      if(!local||b[o+3]!==0||type<1||type>3)continue;
-      var s=offset(b,u32(b,o+16),41);
-      // Only a first-command trainerbattle on a normal trainer object.
-      // New-style scripts have fixed-size fields; rival setup and rematch
-      // do not prove which trainer is eventually selected here.
-      if(s==null||b[s]!==0x5c||(b[s+1]&0x42)||(b[s+2]&&b[s+2]!==local))continue;
-      var id=u16(b,s+3);
-      if(!byId.has(id)||(!u32(b,s+5)&&!u32(b,s+9)))continue;
-      if([5,9,13,20,24,28,32,36].some(function(delta){
-        var p=u32(b,s+delta);return p&&offset(b,p,1)==null;
-      }))continue;
-      var places=found.get(id);
-      if(!places){places=new Map();found.set(id,places);}
-      var key=map.mapGroup+':'+map.mapNumber;
+  var mapScriptTags=new Set([1,2,3,4,5,6,7]);
+  var simple={0x00:1,0x01:1,0x16:5,0x17:5,0x18:5,0x19:5,0x1a:5,
+    0x21:5,0x22:5,0x28:3,0x29:3,0x2a:3,0x2b:3,0x2f:3,0x30:1,
+    0x51:3,0x5a:1,0x60:3,0x61:3,0x62:3,0x66:1,0x68:1,0x69:1,
+    0x6a:1,0x6b:1,0x6c:1,0x6d:1,0x6e:3,0x97:2,0x98:3,0xd9:1};
+  var conditionOps=new Set([0x21,0x22,0x2b,0x60,0x6e]);
+  var direct=0, expanded=0, rematches=0;
+  function ptr(p,size){return offset(b,u32(b,p),size);}
+  function add(id,map,method,event){
+    var places=found.get(id);
+    if(!places){places=new Map();found.set(id,places);}
+    var key=map.mapGroup+':'+map.mapNumber, prev=places.get(key);
+    if(prev&&prev.method==='Direct trainer battle')return;
+    if(!prev||method==='Direct trainer battle'){
       places.set(key,{
         location:map.name||('Map group '+map.mapGroup+' · map '+map.mapNumber),
-        method:'Direct trainer battle',mapGroup:map.mapGroup,mapNumber:map.mapNumber
+        method:method,mapGroup:map.mapGroup,mapNumber:map.mapNumber,
+        eventLocalId:event||undefined
       });
       matchedMaps.add(key);
     }
   }
+  function inspect(p,root,map,locals,method){
+    var todo=[{p:p,stack:[],comparison:false}], seen=new Set(), traversed=0;
+    while(todo.length&&traversed<384){
+      var state=todo.pop(), at=state.p, stack=state.stack, cmp=state.comparison;
+      while(at>=0xc0&&at<b.length&&traversed++<384){
+        var key=at+'|'+stack.join(',')+'|'+(cmp?1:0);
+        if(seen.has(key))break;
+        seen.add(key);
+        var op=b[at];
+        if(op===2)break;
+        if(op===3){if(!stack.length)break;at=stack[stack.length-1];stack=stack.slice(0,-1);continue;}
+        if(op===4||op===5||op===6||op===7){
+          var conditional=op===6||op===7, call=op===4||op===7, step=conditional?6:5;
+          var dest=ptr(at+(conditional?2:1),1);
+          if(dest==null||(conditional&&(!cmp||b[at+1]>5))||(call&&stack.length>=6))break;
+          if(conditional)todo.push({p:at+step,stack:stack,comparison:cmp});
+          if(call)stack=stack.concat(at+step);
+          at=dest;continue;
+        }
+        if(op===0x5c){
+          if(at+41>b.length||(b[at+1]&0x42))break; // Dynamic rematches and early-rival substitution.
+          var a=u16(b,at+3), z=u16(b,at+18), localA=b[at+2], localB=b[at+17];
+          if(!byId.has(a)||(z&&!byId.has(z))||(localA&&!locals.has(localA))||
+             (z&&localB&&!locals.has(localB))||(!u32(b,at+5)&&!u32(b,at+9)))break;
+          if([5,9,13,20,24,28,32,36].some(function(delta){return u32(b,at+delta)&&ptr(at+delta,1)==null;}))break;
+          var directRoot=method==='Object event trainer script'&&at===root.start&&root.trainerType>=1&&
+            root.trainerType<=3&&(!localA||localA===root.local);
+          add(a,map,directRoot?'Direct trainer battle':method,localA||root.local);
+          if(z)add(z,map,method,localB||root.local);
+          // Do not infer flow from an unmodeled post-battle state.
+          break;
+        }
+        if(op===0x4f||op===0x50||op===0x67){
+          var n=op===0x4f?7:op===0x50?9:5;
+          if(at+n>b.length||ptr(at+(op===0x67?1:3),1)==null)break;
+          at+=n;continue;
+        }
+        var len=simple[op];
+        if(!len||at+len>b.length)break;
+        if(conditionOps.has(op))cmp=true;
+        at+=len;
+      }
+    }
+  }
+  function scriptRoots(top){
+    var roots=[], tags=new Set();
+    if(top==null)return roots;
+    for(var i=0;i<=7;i++){
+      var p=top+5*i;
+      if(p>=b.length)return [];
+      var tag=b[p];if(!tag)return roots;
+      if(!mapScriptTags.has(tag)||tags.has(tag)||p+5>b.length)return [];
+      tags.add(tag);
+      var q=ptr(p+1,1);
+      if(q==null)return [];
+      if(tag!==2&&tag!==4){roots.push(q);continue;}
+      var terminated=false;
+      for(var j=0;j<=32;j++){
+        var r=q+j*8, condition=u16(b,r);
+        if(condition===0){terminated=true;break;}
+        if(condition==null||r+8>b.length)return [];
+        // The subtable selects scripts with a saved or special variable.
+        if(condition<0x4000||condition>=0x9000)return [];
+        var target=ptr(r+4,1);if(target==null)return [];
+        roots.push(target);
+      }
+      if(!terminated)return [];
+    }
+    return [];
+  }
+  for(var map of mapHeaders){
+    var events=ptr(map.header+4,20), roots=[], locals=new Set();
+    if(events!=null&&!(events&3)){
+      var objects=ptr(events+4,b[events]*24);
+      if(objects!=null&&!(objects&3))for(var i=0;i<b[events];i++){
+        var o=objects+i*24,type=u16(b,o+12),local=b[o];
+        if(!local||b[o+3]!==0||type>3||locals.has(local))continue;
+        locals.add(local);
+        var start=ptr(o+16,1);
+        if(start!=null)roots.push({start:start,local:local,trainerType:type,method:'Object event trainer script'});
+      }
+      var coords=ptr(events+12,b[events+2]*16);
+      if(coords!=null&&!(coords&3))for(var j=0;j<b[events+2];j++){
+        var c=ptr(coords+j*16+12,1);
+        if(c!=null)roots.push({start:c,method:'Coordinate event trainer script'});
+      }
+      var backgrounds=ptr(events+16,b[events+3]*12);
+      if(backgrounds!=null&&!(backgrounds&3))for(var k=0;k<b[events+3];k++){
+        var g=backgrounds+k*12;
+        if(b[g+5]>4)continue; // Hidden items and secret bases are not scripts.
+        var s=ptr(g+8,1);
+        if(s!=null)roots.push({start:s,method:'Background event trainer script'});
+      }
+    }
+    for(var mounted of scriptRoots(ptr(map.header+8,1)))roots.push({start:mounted,method:'Map event trainer script'});
+    for(var root of roots)inspect(root.start,root,map,locals,root.method);
+  }
   if(found.size<4||matchedMaps.size<2)return;
-  for(var entry of found)byId.get(entry[0]).locations=Array.from(entry[1].values());
-  warnings.push('Verified map locations for '+found.size+' trainers from direct trainer objects; scripted battles may have no location.');
+  var indexed=findExpansionRematchLocations(b,mapHeaders,byId,found);
+  var rematchAdded=new Set();
+  if(indexed)for(var row of indexed.rows)for(var id of row.ids){
+    if(!found.has(id))rematchAdded.add(id);
+    add(id,row.map,'Indexed rematch location');
+  }
+  for(var entry of found){
+    var values=Array.from(entry[1].values());
+    byId.get(entry[0]).locations=values;
+    if(rematchAdded.has(entry[0]))rematches++;
+    else if(values.some(function(place){return place.method==='Direct trainer battle';}))direct++;else expanded++;
+  }
+  warnings.push('Verified map references for '+found.size+' trainers ('+direct+' direct, '+expanded+
+    ' additional scripted, '+rematches+' additional indexed rematches). Dynamic roster or event conditions are not resolved.');
+}
+
+// Fixed pickup and direct mart formats used by modern pokeemerald-expansion.
+// Input topology must already be validated against the ROM's map-group root.
+function readDirectItemLocations(b,mapHeaders,itemDetails,warnings){
+  if(!Array.isArray(mapHeaders)||!itemDetails)return null;
+  var byItem=new Map(),ballScripts=new Map(),matched=new Set(),
+    counts={fixedPickups:0,hiddenPickups:0,shopStock:0},visitedMaps=new Set();
+  function known(id){return id>0&&Object.prototype.hasOwnProperty.call(itemDetails,id)
+    &&itemDetails[id]&&typeof itemDetails[id].name==='string'&&itemDetails[id].name.trim().length>1;}
+  function ptr(at,min){
+    if(!Number.isInteger(at)||at<0||at+4>b.length)return null;
+    return offset(b,u32(b,at),min);
+  }
+  function mapName(map){return map.name||('Map group '+map.mapGroup+' · map '+map.mapNumber);}
+  function record(id,map,kind,x,y,qty,conditional){
+    if(!known(id))return;
+    var floor=kind==='shopStock'?null:[x,y,qty],k=[map.mapGroup,map.mapNumber,kind,floor&&x,floor&&y].join(':');
+    if(!byItem.has(id))byItem.set(id,new Map());
+    var locations=byItem.get(id),where={location:mapName(map),mapGroup:map.mapGroup,mapNumber:map.mapNumber,
+      source:'verified-compiled-map-events',kind:kind,method:kind==='shopStock'?
+        (conditional?'Shop stock (progress-dependent branch)':'Shop stock'):
+        (kind==='hiddenPickups'?'Hidden item':'Item ball')+' · ('+x+', '+y+')'+(qty>1?' ×'+qty:'')};
+    if(floor){where.x=x;where.y=y;where.quantity=qty;}
+    if(kind==='shopStock')where.conditional=!!conditional;
+    if(locations.has(k)){
+      if(kind==='shopStock'&&!conditional&&locations.get(k).conditional)locations.set(k,where);
+      return;
+    }
+    locations.set(k,where);
+    counts[kind]++;
+    matched.add(map.mapGroup+':'+map.mapNumber);
+  }
+  function commonItemBall(at){
+    // Verify the shared finditem/variable hand-off, not just the object's art.
+    // Native target is only range-checked; no ROM code or scripts are executed.
+    if(at==null||at+18>b.length||b[at]!==0x23||(u32(b,at+1)&1)!==1
+        ||offset(b,u32(b,at+1)&~1,2)==null)return false;
+    var tail=[0x1a,0,0x80,0x0d,0x80,0x1a,1,0x80,9,0x80,9,1,2];
+    return tail.every(function(value,i){return b[at+5+i]===value;});
+  }
+  function literalItemBall(at){
+    if(at==null||at+13>b.length||b[at]!==0x1a||u16(b,at+1)!==0x8000
+      ||b[at+5]!==0x1a||u16(b,at+6)!==0x8001
+      ||b[at+10]!==9||b[at+11]!==1||b[at+12]!==2)return null;
+    var id=u16(b,at+3),qty=u16(b,at+8);
+    return id<0x4000&&known(id)&&qty>0&&qty<=999?{id:id,qty:qty}:null;
+  }
+  function martList(start){
+    if(start==null||(start&1))return null;
+    var ids=[],seen=new Set();
+    for(var i=0;i<=64;i++){
+      var at=start+2*i;if(at+2>b.length)return null;
+      var id=u16(b,at);
+      if(!id)return ids.length>=2?ids:null;
+      if(!known(id)||seen.has(id))return null;
+      seen.add(id);ids.push(id);
+    }
+    return null;
+  }
+  var martCache=new Map();
+  function martScript(start){
+    if(start==null)return [];
+    if(martCache.has(start))return martCache.get(start);
+    var pending=[{pc:start,flag:false}],found=[],seen=new Set(),budget=24;
+    while(pending.length&&budget>0){
+      var work=pending.pop(),pc=work.pc,flag=work.flag;
+      while(pc<b.length&&budget-->0){
+        var key=pc+':'+flag;
+        if(seen.has(key))break;
+        seen.add(key);
+        var cmd=b[pc];
+        if(cmd===0x6a||cmd===0x5a||cmd===0x66){pc++;continue;} // lock, faceplayer, waitmessage
+        if(cmd===0x67&&pc+5<=b.length&&ptr(pc+1,1)!=null){pc+=5;continue;} // message
+        // Standard msgbox expansion: loadword destination 0; callstd type.
+        if(cmd===0x0f&&pc+8<=b.length&&b[pc+1]===0&&ptr(pc+2,1)!=null
+          &&b[pc+6]===9&&b[pc+7]>=2&&b[pc+7]<=4){pc+=8;continue;}
+        // Only directly recognizable flag conditionals, both paths marked as
+        // conditional. Never follow a generic call/goto, native hook or var.
+        if(cmd===0x2b&&pc+9<=b.length&&u16(b,pc+1)&&b[pc+3]===6&&b[pc+4]<=1){
+          var branch=ptr(pc+5,1);
+          if(branch==null||pending.length>=4)break;
+          pending.push({pc:branch,flag:true});flag=true;pc+=9;continue;
+        }
+        if(cmd===0x86){
+          var list=martList(ptr(pc+1,2));if(list)found.push({list:list,conditional:flag});
+        }
+        break;
+      }
+    }
+    martCache.set(start,found);
+    return found;
+  }
+  for(var map of mapHeaders){
+    if(!map||!Number.isInteger(map.header)||map.header<0||map.header+8>b.length
+      ||!Number.isInteger(map.mapGroup)||!Number.isInteger(map.mapNumber))continue;
+    var mk=map.mapGroup+':'+map.mapNumber;
+    if(visitedMaps.has(mk))continue;
+    visitedMaps.add(mk);
+    var layout=ptr(map.header,8),events=ptr(map.header+4,20);
+    if(layout==null||events==null||(events&3))continue;
+    var w=u32(b,layout),h=u32(b,layout+4);
+    if(!w||!h||w>512||h>512)continue;
+    var bgCount=b[events+3],bg=ptr(events+16,bgCount*12);
+    if(bgCount&&bg!=null&&!(bg&3))for(var i=0;i<bgCount;i++){
+      var e=bg+12*i,x=u16(b,e),y=u16(b,e+2);
+      if(b[e+5]!==7||x>=w||y>=h)continue;
+      var hidden=u32(b,e+8),id=hidden&2047,qty=(hidden>>>24)&127;
+      if(qty)record(id,map,'hiddenPickups',x,y,qty,false);
+    }
+    var objects=ptr(events+4,b[events]*24);
+    if(!b[events]||objects==null||(objects&3))continue;
+    for(var i=0;i<b[events];i++){
+      var o=objects+24*i,x=u16(b,o+4),y=u16(b,o+6);
+      if(!b[o]||b[o+3]||u16(b,o+12)||x>=w||y>=h)continue;
+      var script=ptr(o+16,1),id=u16(b,o+14);
+      if(known(id)&&b[o]===i+1&&u16(b,o+20)&&commonItemBall(script)){
+        if(!ballScripts.has(script))ballScripts.set(script,[]);
+        ballScripts.get(script).push({id:id,map:map,x:x,y:y,qty:(b[o+10]&15)||1});
+      }
+      if(!id&&u16(b,o+20)){
+        var literal=literalItemBall(script);
+        if(literal)record(literal.id,map,'fixedPickups',x,y,literal.qty,false);
+      }
+      if(!id)for(var inventory of martScript(script))for(var item of inventory.list)
+        record(item,map,'shopStock',null,null,1,inventory.conditional);
+    }
+  }
+  var confirmed=Array.from(ballScripts.values()).filter(function(rows){
+    return rows.length>=4&&new Set(rows.map(x=>x.map.mapGroup+':'+x.map.mapNumber)).size>=2;
+  });
+  if(confirmed.length===1)for(var ball of confirmed[0])
+    record(ball.id,ball.map,'fixedPickups',ball.x,ball.y,ball.qty,false);
+  if(!byItem.size)return null;
+  for(var entry of byItem){
+    var detail=itemDetails[entry[0]];
+    // Preserve source-matched information and place new verified records after it.
+    detail.locations=(Array.isArray(detail.locations)?detail.locations:[]).concat(Array.from(entry[1].values()));
+  }
+  counts.maps=matched.size;
+  if(Array.isArray(warnings))warnings.push('Verified '+counts.fixedPickups+' item balls, '+counts.hiddenPickups+
+    ' hidden pickups and '+counts.shopStock+' item/shop pairs from compiled maps. Dynamic stock, scripted gifts and other acquisition paths were not inferred.');
+  return counts;
 }
 
 // Recover the standard compiled Emerald gWildMonHeaders structure when there
@@ -1484,7 +1927,7 @@ function importRom(value,options){
       warnings.push('Recovered '+Object.keys(dexDescriptions.rows).length+' Pokédex descriptions from validated compiled species records.');
     }
   }
-  var modernMoves=null, modernAbilities=null;
+  var modernMoves=null, modernAbilities=null, itemIcons=null;
   if(!data.moves&&header&&header.moveNames!=null){data.moves=extractNames(b,header.moveNames,13,Math.min((rhh&&rhh.moves)||355,2048));}
   if(!data.moves&&header&&header.movesInfo!=null){
     var foundMoves=inferPointerTable(b,header.movesInfo,0,{1:'Pound',2:'Karate Chop',3:'Double Slap'},(rhh&&rhh.moves)||355,24,256);
@@ -1520,6 +1963,7 @@ function importRom(value,options){
           data.itemDetails[id]=Object.assign({name:data.items[id]},itemMetadata&&itemMetadata[id]);
           if(itemDescriptions.rows[id])data.itemDetails[id].description=itemDescriptions.rows[id];
         });
+        if(itemMetadata)itemIcons=createModernItemIconReader(b,header.itemsInfo,foundItems,itemMetadata);
         if(itemMetadata)warnings.push('Recovered prices and pocket fields from '+Object.keys(itemMetadata).length+' validated modern item records.');
         warnings.push('Recovered '+Object.keys(itemDescriptions.rows).length+' item descriptions from validated compiled item records.');
       }
@@ -1540,6 +1984,11 @@ function importRom(value,options){
       var detailsFound=readModernMoveDetails(b,header.movesInfo,modernMoves,MODERN_TYPES);
       if(detailsFound){
         data.moveDetails=detailsFound;
+        var machines=itemIcons&&readModernMachineIconPairs(b,data.itemDetails,detailsFound);
+        if(machines){
+          itemIcons.registerMachines(machines);
+          warnings.push('Recovered '+machines.size+' compiled TM/HM icons with their move-type palettes.');
+        }
         data.movePP=Object.fromEntries(Object.keys(detailsFound).map(function(id){return [id,detailsFound[id].pp];}));
       }
     }
@@ -1586,7 +2035,13 @@ function importRom(value,options){
     }
   }
   if(!Array.isArray(data.trainerTeams))warnings.push('Trainer teams are not indexed in this ROM; a validated ROM metadata manifest is required for complete trainer data.');
-  if(rawEncounterAreas)addCompiledMapSectionNames(b,rawEncounterAreas,warnings,rawTrainerProbe);
+  var decodedMaps=rawEncounterAreas?addCompiledMapSectionNames(b,rawEncounterAreas,warnings,rawTrainerProbe):null;
+  if(decodedMaps&&decodedMaps.mapCatalog.length){
+    if(!Array.isArray(data.mapCatalog))data.mapCatalog=decodedMaps.mapCatalog;
+    if(!embedded&&rhh&&speciesLayout&&speciesLayout.typeNames===MODERN_TYPES&&data.itemDetails)
+      readDirectItemLocations(b,decodedMaps.topology,data.itemDetails,warnings);
+    warnings.push('Cataloged '+decodedMaps.mapCatalog.length+' compiled maps; shared names and unresolved dynamic warp destinations are not guessed.');
+  }
   if(!Array.isArray(data.routeEncounters))warnings.push('Unable to identify a reliable compiled wild-encounter table; complete routes and maps require a source-matched ROM metadata index.');
   if(!header)warnings.push('The standard Emerald GF ROM header was not located.');
   if(!rhh)warnings.push('Expansion metadata (RHHEXP) was not located; species limits may be incomplete.');
@@ -1610,7 +2065,7 @@ function importRom(value,options){
   var isComplete=!!embedded&&!missingIndexFields.length;
   if(embedded&&missingIndexFields.length)
     warnings.push('This ROM has an incomplete reference index: '+missingIndexFields.join(', ')+'. Missing fields are not verified.');
-  return {details:details,header:header,rhh:rhh,trainerPortraits:trainerPortraits,rawTrainerProfile:rawTrainerProbe?{profile:rawTrainerProbe.profile,slots:rawTrainerProbe.slots,banks:rawTrainerProbe.banks}:null,data:data,battleSprites:battleSprites,icons:icons,iconUrls:urls,shinyIconUrls:shinyUrls,counts:counts,source:source,warnings:warnings,complete:isComplete,missingIndexFields:missingIndexFields,saveProfile:indexedSaveProfile};
+  return {details:details,header:header,rhh:rhh,trainerPortraits:trainerPortraits,rawTrainerProfile:rawTrainerProbe?{profile:rawTrainerProbe.profile,slots:rawTrainerProbe.slots,banks:rawTrainerProbe.banks}:null,data:data,battleSprites:battleSprites,itemIcons:itemIcons,icons:icons,iconUrls:urls,shinyIconUrls:shinyUrls,counts:counts,source:source,warnings:warnings,complete:isComplete,missingIndexFields:missingIndexFields,saveProfile:indexedSaveProfile};
 }
 // A CRC verifies transport integrity. A SHA-256 digest additionally binds the
 // source-exported metadata to the exact live compiled ROM that was indexed.
@@ -1733,5 +2188,5 @@ async function importRomAsync(value,options){
   else imported.warnings.push(integrity.reason||'Indexed ROM source identity could not be verified.');
   return imported;
 }
-return {readDirectTrainerLocations:readDirectTrainerLocations,scanExpansionTrainerPortraits:scanExpansionTrainerPortraits,decodeSmolGba:decodeSmolGba,createBattleSpriteReader:createBattleSpriteReader,readModernEvolutionList:readModernEvolutionList,scanExpansionTrainerTeams:scanExpansionTrainerTeams,scanTimedWildEncounters:scanTimedWildEncounters,scanWildEncounters:scanWildEncounters,importRomAsync:importRomAsync,verifyIndexedSource:verifyIndexedSource,sha256Hex:sha256Hex,portableSha256:portableSha256,importRom:importRom,readIcon:readIcon,tilesToRgba:tilesToRgba,lz77:lz77,crc32:crc32,gbaString:gbaString,scanHeader:scanHeader,scanRhh:scanRhh,inferSpeciesLayoutFromStructure:inferSpeciesLayoutFromStructure,parseEmbedded:parseEmbedded,MAGIC:MAGIC};
+return {findExpansionRematchLocations:findExpansionRematchLocations,readModernMachineIconPairs:readModernMachineIconPairs,readDirectItemLocations:readDirectItemLocations,readDirectTrainerLocations:readDirectTrainerLocations,scanExpansionTrainerPortraits:scanExpansionTrainerPortraits,decodeSmolGba:decodeSmolGba,createBattleSpriteReader:createBattleSpriteReader,readModernItemIcon:readModernItemIcon,createModernItemIconReader:createModernItemIconReader,readModernEvolutionList:readModernEvolutionList,scanExpansionTrainerTeams:scanExpansionTrainerTeams,scanTimedWildEncounters:scanTimedWildEncounters,scanWildEncounters:scanWildEncounters,importRomAsync:importRomAsync,verifyIndexedSource:verifyIndexedSource,sha256Hex:sha256Hex,portableSha256:portableSha256,importRom:importRom,readIcon:readIcon,tilesToRgba:tilesToRgba,lz77:lz77,crc32:crc32,gbaString:gbaString,scanHeader:scanHeader,scanRhh:scanRhh,inferSpeciesLayoutFromStructure:inferSpeciesLayoutFromStructure,parseEmbedded:parseEmbedded,MAGIC:MAGIC};
 });

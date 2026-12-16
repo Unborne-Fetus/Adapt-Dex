@@ -219,7 +219,17 @@ for(let i=0;i<24;i++){
 }
 put16(namedMaps,thumbPc,0x4802);
 put32(namedMaps,0x7160C,romPtr(namesTable));
-const namedImport=R.importRom(namedMaps).data.routeEncounters;
+// The entire validated group span is available, not only maps with grass.
+const warpTable=0x71d00;
+namedMaps.set([0,2,0,0],mapEvents);
+put32(namedMaps,mapEvents+8,romPtr(warpTable));
+namedMaps.set([0,0,0,0,0,4,2,2, 0,0,0,0,0,255,255,255],warpTable);
+const namedData=R.importRom(namedMaps).data;
+const namedImport=namedData.routeEncounters;
+assert.strictEqual(namedData.mapCatalog.length,11);
+const nonEncounterMap=namedData.mapCatalog.find(m=>m.mapGroup===0&&m.mapNumber===0);
+assert(nonEncounterMap,'Map catalog retains a map without compiled grass');
+assert.deepStrictEqual(nonEncounterMap.warps,[{map:'Quartz Vale 2 (Map 2.2)',warpId:'4'}]);
 assert.strictEqual(namedImport[0].name,'Quartz Vale 2');
 assert.strictEqual(namedImport[1].name,namedImport[0].name);
 assert.notStrictEqual(namedImport[1].id,namedImport[0].id,'Shared region label must never replace map identity');
@@ -322,12 +332,14 @@ put16(defaultTimed,sentinelAt,0xffff);
 const defaultWarnings=[], defaultScan=R.scanWildEncounters(defaultTimed,1000,defaultWarnings);
 assert.strictEqual(defaultScan.count,8);
 assert(defaultWarnings.some(w=>w.includes('1 alternate encounter tables')));
+assert.strictEqual(defaultScan.areas[0].methods[0].name,'Walking');
+assert.strictEqual(defaultScan.areas[0].methods[1].name,'Surfing');
 assert.deepStrictEqual(defaultScan.areas[0].methods.map(m=>m.slots.length),[24,11]);
 assert.strictEqual(defaultScan.areas[0].methods[0].slots.at(-1).slot,25);
 assert.strictEqual(defaultScan.areas[0].methods[1].slots.at(-1).slot,12);
 assert(!defaultScan.areas[0].methods[0].slots.some(s=>s.slot===5));
 assert(defaultScan.areas[4].methods.some(m=>m.variantIndex===1));
-assert(defaultScan.areas[0].methods[0].name.includes('Default'));
+assert(defaultScan.areas[4].methods.some(m=>m.name==='Alternate table 1 · Walking'));
 put32(defaultTimed,sentinelAt+8,0x08070000);
 assert.strictEqual(R.scanTimedWildEncounters(defaultTimed,1000,[]).count,0);
 

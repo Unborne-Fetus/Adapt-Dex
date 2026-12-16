@@ -9,6 +9,7 @@ assert(exists('index.html'),'Web entry point is missing');
 const html=read('index.html');
 assert(html.includes('<title>Adapt Dex</title>'),'Web branding is missing');
 assert(html.includes('id="compat-launch"'),'ROM chooser is missing');
+assert(!html.includes('id="launch-load-github"')&&!html.includes('id="launch-github-url"'),'Public web launcher must not expose GitHub import');
 assert(html.includes('id="launch-save-file"'),'Optional save input is missing');
 assert(!html.includes('<script src="android-bridge.js"></script>'),'Android native bridge was accidentally included');
 for(const match of html.matchAll(/<script\s+src="([^"]+)"/g)){
