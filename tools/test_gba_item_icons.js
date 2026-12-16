@@ -28,6 +28,7 @@ for(let id=1;id<=10;id++){
 }
 const reader=R.createModernItemIconReader(b,0,{stride:48,names:ids},meta);
 assert(reader.has(1));
+assert.equal(reader.count,Object.keys(meta).length-1);
 assert(!reader.has(10),'TM record is not taken as a direct item icon');
 assert.equal(reader.get(999),null);
 const pixels=reader.get(1);
@@ -79,6 +80,8 @@ assert.equal(directMachines.size,24);
 assert.deepEqual(directMachines.get(100),[cpu(tmPic),cpu(normalPal-32)]);
 assert.deepEqual(directMachines.get(220),[cpu(hmPic),cpu(normalPal-32)]);
 assert(!directMachines.has(120),'reserved blank machines must remain unassigned');
+reader.registerMachines(directMachines);
+assert.equal(reader.count,Object.keys(meta).length-1+directMachines.size);
 word(0xa008,cpu(hmPic));word(0xa00c,cpu(tmPic));
 assert.equal(R.readModernMachineIconPairs(b,machineItems,machineMoves),null,'ambiguous source reference must fail closed');
 console.log('Modern GBA TM/HM pairing passed');

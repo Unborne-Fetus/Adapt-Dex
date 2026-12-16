@@ -866,7 +866,7 @@ function createModernItemIconReader(b,base,table,metadata){
     if(readModernItemIcon(b,pair[0],pair[1]))valid++;
   }
   if(valid<Math.ceil(n*.8))return null;
-  return {has:function(id){return pairs.has(Number(id));},get:function(id){
+  return {get count(){return pairs.size;},has:function(id){return pairs.has(Number(id));},get:function(id){
     var pair=pairs.get(Number(id));
     return pair?readModernItemIcon(b,pair[0],pair[1]):null;
   },registerMachines:function(machines){
