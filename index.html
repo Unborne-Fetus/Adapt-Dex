@@ -807,10 +807,10 @@ header.top{border-bottom-color:#a17b0d;}
   </section>
 
   <section id="dex-tab-panel" class="main-tab-panel" role="tabpanel" aria-labelledby="tab-dex" style="display:none;">
-    <div class="section-heading"><h3>Brisk Pok&eacute;dex</h3><span class="count" id="dex-count"></span></div>
+    <div class="section-heading"><h3>Pok&eacute;dex</h3><span class="count" id="dex-count"></span></div>
     <p class="route-intro">Species information is recovered from the selected ROM or its matching reference index; missing fields are not filled from unrelated games.</p>
     <div class="dex-tools">
-      <input id="dex-search" type="search" placeholder="Search Pok&eacute;mon, type, or ability…" aria-label="Search the Brisk Pokédex">
+      <input id="dex-search" type="search" placeholder="Search Pok&eacute;mon, type, or ability…" aria-label="Search the Pokédex">
       <select id="dex-type" aria-label="Filter Pokédex by type">
         <option value="all">All types</option>
       </select>
@@ -827,7 +827,7 @@ header.top{border-bottom-color:#a17b0d;}
       </select>
     </div>
     <div class="dex-layout">
-      <aside class="dex-list" id="dex-list" aria-label="Brisk Pokédex species"></aside>
+      <aside class="dex-list" id="dex-list" aria-label="Pokédex species"></aside>
       <div class="dex-detail" id="dex-detail" aria-live="polite"></div>
     </div>
   </section>
@@ -836,7 +836,7 @@ header.top{border-bottom-color:#a17b0d;}
     <div class="section-heading"><h3>Trainer Teams</h3><span class="count" id="trainer-count"></span></div>
     <p class="route-intro">Browse trainer teams extracted from the selected game when its ROM data or source index provides them.</p>
     <div class="trainer-tools">
-      <input id="trainer-search" type="search" placeholder="Search trainer, class, Pok&eacute;mon, move, ability, or item…" aria-label="Search Brisk trainer teams">
+      <input id="trainer-search" type="search" placeholder="Search trainer, class, Pok&eacute;mon, move, ability, or item…" aria-label="Search trainer teams">
       <select id="trainer-class" aria-label="Filter trainers by class"><option value="all">All classes</option></select>
       <select id="trainer-size" aria-label="Filter trainers by party size">
         <option value="all">Any team size</option>
@@ -849,7 +849,7 @@ header.top{border-bottom-color:#a17b0d;}
       </select>
     </div>
     <div class="trainer-layout">
-      <aside class="trainer-list" id="trainer-list" aria-label="Brisk trainers"></aside>
+      <aside class="trainer-list" id="trainer-list" aria-label="Trainer teams"></aside>
       <div class="trainer-detail" id="trainer-detail" aria-live="polite"></div>
     </div>
   </section>
@@ -1013,7 +1013,7 @@ header.top{border-bottom-color:#a17b0d;}
       </details>
 
       <details class="guide-card">
-        <summary>Brisk Pok&eacute;dex</summary>
+        <summary>Pok&eacute;dex</summary>
         <div class="guide-body">
           <p>The Pokédex combines selected-game Pokémon information with supported save progress.</p>
           <ul>
@@ -3371,7 +3371,7 @@ function renderPokedex(){
     var ad=Number(ae.nationalDex||99999), bd=Number(be.nationalDex||99999);
     return ad-bd || Number(ae.isMega)-Number(be.isMega) || Number(a)-Number(b);
   });
-  document.getElementById('dex-count').textContent = ids.length + ' of ' + Object.keys(allSpecies).length + ' Brisk species';
+  document.getElementById('dex-count').textContent = ids.length + ' of ' + Object.keys(allSpecies).length + ' species';
   list.innerHTML = '';
   detail.innerHTML = '';
   if (!ids.length){
@@ -4246,7 +4246,7 @@ function renderAbilities(){
     var grid=el('div',{class:'reference-users'});
     species.forEach(function(speciesId){grid.appendChild(referenceSpeciesCard(speciesId));});
     users.appendChild(grid);
-  }else users.appendChild(el('div',{class:'dex-muted',text:'No Brisk species is listed with this ability.'}));
+  }else users.appendChild(el('div',{class:'dex-muted',text:'No species is listed with this ability.'}));
   detail.appendChild(users);
 }
 

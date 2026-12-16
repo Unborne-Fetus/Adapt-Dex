@@ -59,7 +59,7 @@ for(let i=0;i<24;i++){
   view.setUint16(itemLookup+4*i+2,i+1,true);
 }
 machineItems[120]={name:'TM21',pocket:'TMs & HMs'};
-function textGba(str){return Uint8Array.from([...Array.from(str,c=>c==='?'?172:c.charCodeAt(0)+(c===c.toUpperCase()?122:116)),255]);}
+function textGba(str){return Uint8Array.from([...Array.from(str,c=>c==='?'?172:c===' '?0:c.charCodeAt(0)+(c===c.toUpperCase()?122:116)),255]);}
 for(let i=0;i<types.length;i++){
   const type=types[i],slot=typeBase+40*i,r=Math.max(0,order.indexOf(type));
   b.set(textGba(type==='Mystery'?'???':type),slot);
@@ -85,3 +85,98 @@ assert.equal(reader.count,Object.keys(meta).length-1+directMachines.size);
 word(0xa008,cpu(hmPic));word(0xa00c,cpu(tmPic));
 assert.equal(R.readModernMachineIconPairs(b,machineItems,machineMoves),null,'ambiguous source reference must fail closed');
 console.log('Modern GBA TM/HM pairing passed');
+
+// Old upstream Item ABI omits ItemInfo's final callback; pic and palette
+// stay at +36/+40. Verify import itself, with and without RHHEXP and with a
+// forked pocket numbering that cannot certify pricing/pockets.
+function expansion14ItemRom(withRhh,forkPockets){
+  const rom=new Uint8Array(2*1024*1024),v=new DataView(rom.buffer);
+  const w=(at,value)=>v.setUint32(at,value>>>0,true),h=0x200,table=0x30000;
+  const write=(at,str)=>rom.set(Buffer.from(str,'ascii'),at);
+  const gba=(at,str)=>{
+    const bytes=Array.from(str,c=>c===' '?0:c>='0'&&c<='9'?c.charCodeAt(0)+113:
+      c>='A'&&c<='Z'?c.charCodeAt(0)+122:c>='a'&&c<='z'?c.charCodeAt(0)+116:0xad);
+    rom.set([...bytes,255],at);
+  };
+  write(0xa0,'EXPANSION QA');write(0xac,'BPEE');rom[0xb2]=0x96;
+  w(h,2);w(h+4,2);write(h+8,'pokemon emerald version');
+  w(h+188,cpu(0x10000));w(h+112,151);
+  w(h+136,3500);w(h+140,3900);w(h+144,0x234);w(h+148,0x238);
+  w(h+200,cpu(table));
+  const names=['','Poke Ball','Great Ball','Ultra Ball','Master Ball','Potion','Oran Berry','Old Rod'];
+  if(withRhh){
+    const f=0x500;write(f,'RHHEXP');rom[f+6]=1;rom[f+7]=14;rom[f+8]=3;
+    v.setUint16(f+10,300,true);v.setUint16(f+12,151,true);v.setUint16(f+20,430,true);
+  }
+  for(let id=1;id<=421;id++){
+    const p=table+44*id,text=0x50000+id*112,img=0x90000+id*320,colors=img+288;
+    // SMOL: literal 144 words => 299-byte stream plus alignment.
+    const pic=0xb5000+id*320;
+    let name=names[id]||'Example Item '+id;
+    gba(text,name);gba(text+36,'This test item has a clear original description '+id+'.');
+    w(p,id===7?0:id*10);w(p+12,cpu(text+36));w(p+20,cpu(text));
+    rom[p+30]=(forkPockets?(id<=4?7:6):(id<=4?1:id===6?3:id===7?4:0))<<3;
+    w(p+36,cpu(pic));w(p+40,cpu(colors));
+    w(pic,1+(72<<4)+(144<<18));w(pic+4,3<<19);
+    rom.fill(0x21,pic+8,pic+32);rom.set([0,144,1],pic+296);
+    v.setUint16(colors+2,0x1f,true);v.setUint16(colors+4,0x3e0,true);
+  }
+  return rom;
+}
+const older=R.importRom(expansion14ItemRom(true,false));
+assert.equal(older.rhh.version,'1.14.3');
+assert.equal(older.data.itemDetails[1].pocket,'Poké Balls');
+assert.equal(older.data.itemDetails[7].price,0);
+assert.equal(older.itemIcons.count,421);
+assert.equal(older.itemIcons.get(420).length,24*24*4);
+const fork=R.importRom(expansion14ItemRom(true,true));
+assert.equal(fork.data.itemDetails[1].price,undefined);
+assert.equal(fork.itemIcons.get(420).length,24*24*4);
+const noRhh=R.importRom(expansion14ItemRom(false,false));
+assert.equal(noRhh.rhh,null);
+assert.equal(noRhh.itemIcons.get(1).length,24*24*4);
+assert.equal(noRhh.itemIcons.has(420),false,'without a validated count the existing name-table limit still applies');
+console.log('Expansion 1.14 Item ABI and missing-count behavior passed');
+
+// The older move ABI has zero-based categories. Priority sits at +20
+// under the GBA compiler layout; +16 carries unrelated bits.
+const legacyMoves={
+  1:['Pound',1,0,40,100,35,0],2:['Tackle',1,0,40,100,35,0],
+  3:['Quick Attack',1,0,40,100,30,1],4:['Flamethrower',11,1,90,100,15,0],
+  5:['Ice Beam',16,1,90,100,10,0],6:['Thunderbolt',14,1,90,100,15,0],
+  7:['Swords Dance',1,2,0,0,20,0],8:['Growl',1,2,0,100,40,0],
+  9:['Protect',1,2,0,0,10,4],10:['Focus Punch',2,0,150,100,20,-3],
+  11:['Counter',2,0,1,100,20,-5],12:['Tail Whip',1,2,0,100,30,0],
+};
+function syntheticMoveDetails(stride,categoryBase,scramblePriority){
+  const mb=new Uint8Array(4096),dv=new DataView(mb.buffer),names={};
+  mb.set(textGba('A reliable detail description'),1500);
+  for(const [id,[name,type,category,power,accuracy,pp,priority]] of Object.entries(legacyMoves)){
+    const p=+id*stride;names[id]=name;
+    dv.setUint32(p+4,cpu(1500),true);
+    dv.setUint16(p+10,type|((category+categoryBase)<<5)|(power<<7),true);
+    mb[p+12]=accuracy;mb[p+14]=pp;mb[p+16]=9;mb[p+20]=scramblePriority?7:priority&15;
+  }
+  return R.readModernMoveDetails(mb,0,{stride,names},[null,...types]);
+}
+for(const [stride,categoryBase] of [[60,0],[64,1]]){
+  const m=syntheticMoveDetails(stride,categoryBase,false);
+  assert.deepEqual([m[1].type,m[1].category,m[1].power,m[1].accuracy,m[1].pp,m[1].priority],
+    ['Normal','Physical',40,100,35,0]);
+  assert.deepEqual([m[4].type,m[4].category,m[4].power,m[4].accuracy,m[4].pp],
+    ['Fire','Special',90,100,15]);
+  assert.equal(m[3].priority,1);
+  assert.equal(m[7].category,'Status');
+  assert.equal(m[10].priority,-3);
+}
+assert.equal(syntheticMoveDetails(60,1,false),null);
+assert.equal(syntheticMoveDetails(60,0,true)[10].priority,undefined);
+// Older compiled type tables can have no Mystery palette. Fairy moves
+// then follow Steel without a gap; mismatched gaps still fail closed.
+word(0xa008,0);word(0xa00c,0);
+word(typeBase+40*types.indexOf('Mystery')+36,0);
+word(typeBase+40*types.indexOf('Fairy')+36,cpu(normalPal-17*32));
+assert.equal(R.readModernMachineIconPairs(b,machineItems,machineMoves).size,24);
+word(typeBase+40*types.indexOf('Fairy')+36,cpu(normalPal-18*32));
+assert.equal(R.readModernMachineIconPairs(b,machineItems,machineMoves),null);
+console.log('Expansion 1.14 move categories, signed priority and compact TM/HM palettes passed');

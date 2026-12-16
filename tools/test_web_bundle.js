@@ -8,6 +8,8 @@ const read=p=>fs.readFileSync(path.join(dir,p),'utf8');
 assert(exists('index.html'),'Web entry point is missing');
 const html=read('index.html');
 assert(html.includes('<title>Adapt Dex</title>'),'Web branding is missing');
+assert(exists('web-field-guide.css')&&html.includes('class="field-guide-web"')&&html.includes('href="web-field-guide.css"'),'Field guide theme missing');
+assert(!html.includes('fonts.googleapis.com'),'Web UI must not depend on remote fonts');
 assert(html.includes('id="compat-launch"'),'ROM chooser is missing');
 assert(!html.includes('id="launch-load-github"')&&!html.includes('id="launch-github-url"'),'Public web launcher must not expose GitHub import');
 assert(html.includes('id="launch-save-file"'),'Optional save input is missing');

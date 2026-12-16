@@ -269,6 +269,12 @@ assert.strictEqual(namedImport[1].name,namedImport[0].name);
 assert.notStrictEqual(namedImport[1].id,namedImport[0].id,'Shared region label must never replace map identity');
 assert.strictEqual(namedImport[0].mapSectionId,2);
 assert.strictEqual(namedImport[0].mapType,"MAP_TYPE_UNDERGROUND");
+const oldMapLayout=namedMaps.slice();
+for(let i=0;i<11;i++){
+  oldMapLayout[headers+i*28+22]=21; // weather was before type in older headers
+  oldMapLayout[headers+i*28+23]=3;
+}
+assert.strictEqual(R.importRom(oldMapLayout).data.routeEncounters[0].mapType,'MAP_TYPE_ROUTE');
 const ambiguousMapNames=namedMaps.slice();
 ambiguousMapNames.copyWithin(0x71B00,namesTable,namesTable+24*8);
 put16(ambiguousMapNames,0x71C02,0x4802);
@@ -376,6 +382,41 @@ assert(defaultScan.areas[4].methods.some(m=>m.variantIndex===1));
 assert(defaultScan.areas[4].methods.some(m=>m.name==='Alternate table 1 · Walking'));
 put32(defaultTimed,sentinelAt+8,0x08070000);
 assert.strictEqual(R.scanTimedWildEncounters(defaultTimed,1000,[]).count,0);
+
+// An Expansion default table can contain zero-rate populated methods,
+// regardless of physical ordering, and a legacy-looking side table must
+// not suppress a larger sentinel-validated typed table.
+const zeroRates=defaultTimed.slice();
+put32(zeroRates,sentinelAt+8,0);
+for(let j=0;j<9;j++){
+  const row=defaultHeaders+j*84;
+  const waterInfo=0x79000+j*64,waterRoster=waterInfo-20;
+  const hiddenInfo=0x7A000+j*64,hiddenRoster=hiddenInfo-12;
+  for(const [field,info,roster,n] of [[1,waterInfo,waterRoster,5],[4,hiddenInfo,hiddenRoster,3]]){
+    zeroRates.fill(0,info,info+8);
+    put32(zeroRates,info+4,0x08000000+roster);
+    for(let k=0;k<n;k++){
+      zeroRates[roster+k*4]=zeroRates[roster+k*4+1]=6;
+      put16(zeroRates,roster+k*4+2,37+k);
+    }
+    put32(zeroRates,row+4+field*4,0x08000000+info);
+  }
+}
+const decoyAt=0x6B000,decoyInfo=0x7B000;
+zeroRates[decoyInfo]=20;
+put32(zeroRates,decoyInfo+4,0x08000000+0x70008);
+for(let j=0;j<6;j++){
+  const row=decoyAt+j*20;
+  zeroRates.fill(0,row,row+20);
+  zeroRates[row]=1;zeroRates[row+1]=j;
+  put32(zeroRates,row+4,0x08000000+decoyInfo);
+}
+const zeroScan=R.scanWildEncounters(zeroRates,1000,[]);
+assert.strictEqual(zeroScan.count,8,'Zero-rate typed maps must beat a shorter 20-byte table');
+assert.strictEqual(zeroScan.areas[0].mapGroup,6);
+assert.deepStrictEqual(zeroScan.areas[0].methods.map(m=>[m.type,m.encounterRate,m.slots.length]),[
+  ['land_mons',15,24],['water_mons',0,5],['hidden_mons',0,3]
+]);
 
 const noWild=R.importRom(baseRom());
 assert.strictEqual(noWild.counts.routes,0,'Unverified encounters must not be fabricated');

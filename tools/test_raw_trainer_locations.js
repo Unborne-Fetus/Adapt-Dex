@@ -44,6 +44,20 @@ assert.equal(teams[8].locations,undefined);
 assert.equal(teams[9].locations[0].method,'Coordinate event trainer script');
 assert.equal(teams[10].locations[0].method,'Map event trainer script');
 assert(warnings.some(v=>v.includes('9 trainers')));
+// Legacy mode 4 is a static double battle, not a modern early-rival bit.
+// Use an exact 40-byte payload at EOF and omit the dynamic rematch mode.
+const older=b.subarray(0,0x7028);
+const legacy=Buffer.alloc(0x7028);older.copy(legacy);
+legacy.writeUInt32LE(ptr(0x7000),0x300+16);
+b.copy(legacy,0x7000,0x600,0x628);legacy[0x7001]=0x45;
+legacy[0x641]=0x56;
+const oldTeams=Array.from({length:12},(_,i)=>({trainerId:i+1}));
+readDirectTrainerLocations(legacy,maps,oldTeams,[],'expansion-trainer48-mon36');
+assert.equal(oldTeams[0].locations[0].method,'Direct trainer battle');
+assert.equal(oldTeams[1].locations,undefined);
+const newTeams=Array.from({length:12},(_,i)=>({trainerId:i+1}));
+readDirectTrainerLocations(legacy,maps,newTeams,[],'expansion-trainer52-mon36');
+assert.equal(newTeams[0].locations,undefined);
 function indexed(stride,offset=0x2400){
   const bytes=Buffer.alloc(0x7000), authored=[], links=new Map(), rows=new Map();
   const headers=Array.from({length:8},(_,i)=>({header:0x500+i*0x20,mapGroup:1,mapNumber:i,name:'Map '+i}));

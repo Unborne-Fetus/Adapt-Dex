@@ -2,15 +2,20 @@ const assert=require('node:assert/strict');
 const {scanExpansionTrainerTeams}=require('../gba-rom-import.js');
 const BASE=0x380, TABLE=52, MON=36, SLOTS=32, PARTY=0x5000;
 const limits={species:512,moves:900,items:200,abilities:100};
-function fixture(banks=2,base=BASE){
+function fixture(banks=2,base=BASE,legacy=false){
+  const row=legacy?48:TABLE;
   const b=Buffer.alloc(0x9000);
   for(let bank=0;bank<banks;bank++){
     for(let i=1;i<SLOTS;i++){
       if(i===18)continue;
-      const p=base+(bank*SLOTS+i)*TABLE, q=PARTY+(bank*SLOTS+i)*MON*2;
+      const p=base+(bank*SLOTS+i)*row, q=PARTY+(bank*SLOTS+i)*MON*2;
       b.writeUInt32LE(0x08000000+q,p+8);
-      b[p+28]=1+(i%8);b[p+30]=0x40|(i%2);b[p+32]=i%8;
-      b.set([0xbb+(i%26),0x2d,0xbb+(Math.floor(i/26)),0xff],p+33);
+      if(legacy){
+        b[p+20]=1+(i%8);b[p+22]=i%8;b[p+34]=i%2;b[p+35]=2;b[p+36]=2;
+      }else{
+        b[p+28]=1+(i%8);b[p+30]=0x40|(i%2);b[p+32]=i%8;
+      }
+      b.set([0xbb+(i%26),0x2d,0xbb+(Math.floor(i/26)),0xff],p+(legacy?23:33));
       for(let slot=0;slot<2;slot++){
         const m=q+slot*MON;
         b.writeUInt16LE(11+slot,m+12);b.writeUInt16LE(120+i+bank+slot,m+20);
@@ -57,4 +62,27 @@ for(let i=1;i<SLOTS;i++){
 another.copy(ambiguous,0xa000);
 assert.equal(scanExpansionTrainerTeams(ambiguous,limits,{}),null);
 assert.equal(scanExpansionTrainerTeams(Buffer.alloc(0x8000),limits,{}),null);
-console.log('Expansion trainer layout, relocated tables, ambiguity, variants and pointer bounds passed');
+for(const legacyBase of [0x65c,0x974]){
+  const old=fixture(2,legacyBase,true);
+  const probe=scanExpansionTrainerTeams(old,{...limits,version:'unrelated'},names);
+  assert.ok(probe,'source-defined ABI is selected without any release identity');
+  assert.equal(probe.profile,'expansion-trainer48-mon36');
+  assert.deepEqual([probe.slots,probe.banks,probe.teams.length],[32,2,31]);
+  assert.equal(probe.teams[1].name,'B&A');
+  assert.equal(probe.teams[1].classId,2);
+  assert.equal(probe.teams[1].portraitId,1);
+  assert.equal(probe.teams[1].battleType,'Doubles');
+  assert.equal(probe.teams[1].party[0].species,'Example');
+  assert.equal(probe.teams[1].compiledVariants[0].party[0].speciesId,122);
+  const damaged=Buffer.from(old);damaged[legacyBase+9*48+36]=7;
+  assert.strictEqual(scanExpansionTrainerTeams(damaged,limits,{}),null);
+}
+const mixed=Buffer.alloc(0x14000); fixture(1).copy(mixed);
+const unrelated=fixture(1,BASE,true);
+for(let i=1;i<SLOTS;i++){
+  if(i===18)continue;
+  unrelated.writeUInt32LE(0x0800a000+PARTY+i*MON*2,BASE+i*48+8);
+}
+unrelated.copy(mixed,0xa000);
+assert.strictEqual(scanExpansionTrainerTeams(mixed,limits,{}),null);
+console.log('Both Expansion trainer layouts, relocation, ambiguity, variants and pointer bounds passed');

@@ -69,3 +69,13 @@ b[0x650]=5;ptr(0x651,0x650); // Loop never reaches a mart operation.
 const safe=readDirectItemLocations(b,maps,blocked,[]);
 assert.equal(safe.scriptedGifts,0);assert.equal(safe.shopStock,0);
 console.log('GBA item locations: bounded wrapped shop and conditional gift scripts passed');
+
+// Older BgEvent records have two halfwords and an implicit single item.
+for(let i=0;i<2;i++){
+  const bg=0x1d8+i*0x100;u16(bg+8,2);u16(bg+10,300+i);
+}
+const legacyDetails={1:{name:'Potion'},2:{name:'Antidote'},3:{name:'Ether'}};
+readDirectItemLocations(b,maps,legacyDetails,[],true);
+assert.equal(legacyDetails[2].locations.filter(l=>l.kind==='hiddenPickups').length,2);
+assert(legacyDetails[2].locations.filter(l=>l.kind==='hiddenPickups').every(l=>l.quantity===1));
+console.log('Legacy two-halfword hidden item ABI passed');
