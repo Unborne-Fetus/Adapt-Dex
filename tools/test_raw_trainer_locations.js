@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict');
-const {readDirectTrainerLocations,findExpansionRematchLocations}=require('../gba-rom-import.js');
+const {readDirectTrainerLocations,findExpansionRematchLocations,markTrainerRematchFamilies}=require('../gba-rom-import.js');
 const ptr=x=>0x08000000+x;
 const b=Buffer.alloc(0x7000);
 const teams=Array.from({length:12},(_,i)=>({trainerId:i+1}));
@@ -71,3 +71,17 @@ for(const stride of [14,16]){
   assert.equal(findExpansionRematchLocations(a.bytes,a.headers,a.rows,a.links),null);
 }
 console.log('Static trainer wrappers, explicit event roots, second opponents, cycles, and rematch agreement passed');
+
+const people=new Map([
+  [101,{name:'Valerie',classId:14,portraitId:31}],[102,{name:'Valerie',classId:14,portraitId:31}],
+  [111,{name:'Valerie',classId:71,portraitId:109}],[120,{name:'Valerie',classId:14,portraitId:31}]
+]);
+markTrainerRematchFamilies([{base:101,ids:[101,102],names:true},{base:111,ids:[111,120],names:true}],people);
+assert.equal(people.get(101).rematchFamilyId,101);
+assert.equal(people.get(102).rematchSequence,1);
+assert.equal(people.get(111).rematchFamilyId,undefined);
+assert.equal(people.get(120).rematchFamilyId,undefined,'Similar names are not evidence of family membership');
+const duplicate=new Map([1,2,3].map(id=>[id,{name:'Shared',classId:1,portraitId:2}]));
+markTrainerRematchFamilies([{base:1,ids:[1,2],names:true},{base:2,ids:[2,3],names:true}],duplicate);
+assert.equal(duplicate.get(2).rematchFamilyId,undefined,'Conflicting compiled families must not be combined');
+console.log('Verified rematch family grouping excludes lookalikes and conflicting rows');

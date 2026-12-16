@@ -487,6 +487,75 @@ function readShortDescription(b,ptr,max){
   }
   return '';
 }
+// Ability prose needs punctuation that the historical species-name
+// decoder deliberately ignores. These are Gen III international glyphs,
+// not ROM-specific mechanics or a list of predefined ability names.
+var ABILITY_GLYPHS={0x2d:'&',0x2e:'+',0x35:'=',0x36:';',0x39:'~',0x51:'¿',0x52:'¡',
+  0x5a:'Í',0x5b:'%',0x5c:'(',0x5d:')',0x68:'â',0x6f:'í',0x85:'<',0x86:'>',
+  0xaf:'·',0xb0:'…',0xb1:'“',0xb2:'”',0xb3:'‘',0xb7:'¥',0xb9:'×',0xba:'/',
+  0xf1:'Ä',0xf2:'Ö',0xf3:'Ü',0xf4:'ä',0xf5:'ö',0xf6:'ü'};
+var ABILITY_TEXT_COMMANDS={1:1,2:1,3:1,4:3,5:1,6:1,7:0,8:1,9:0,10:0,11:2,12:1,
+  13:1,14:1,15:0,16:2,17:1,18:1,19:1,20:1,21:0,22:0,23:0,24:0,25:1,26:1,27:1,28:3};
+function readAbilityDescription(b,ptr,max){
+  var start=offset(b,ptr,1);
+  if(start==null)return '';
+  var end=Math.min(start+max,b.length),out='',unknown=0;
+  for(var at=start;at<end;at++){
+    var byte=b[at];
+    if(byte===255){
+      out=out.replace(/ +/g,' ').trim();
+      return out.length>=8&&unknown<=(at-start)/10&&/[a-z]{3}/i.test(out)?out:'';
+    }
+    if(byte===0xfa||byte===0xfb||byte===0xfe){out+=' ';continue;}
+    if(byte===0xfc){
+      var cmd=b[++at],n=ABILITY_TEXT_COMMANDS[cmd];
+      if(n==null||at+n>=end)return '';
+      if(cmd===12){
+        // The international escaped tall plus is a real modifier.
+        out+=b[at+1]===0xfb?'+':'�';
+      }
+      if(cmd===21||cmd===22)out+='�'; // language switches require a different glyph map
+      at+=n;
+      continue;
+    }
+    if(byte===0xfd||byte===0xf7){
+      if(++at>=end)return '';
+      out+='[unresolved text]';
+      continue;
+    }
+    if(byte===0x53&&at+1<end&&b[at+1]===0x54){out+='Pokémon';at++;continue;}
+    var glyph=ABILITY_GLYPHS[byte]||gbaChar(byte);
+    if(glyph)out+=glyph;
+    else {out+='�';unknown++;}
+  }
+  return '';
+}
+function clarifyAbilityDescription(raw){
+  if(!raw||/�|\[unresolved text\]/.test(raw))return raw;
+  // Expand only bounded, complete clauses. Do not "recognize" an ability
+  // by name or guess missing directions, thresholds, chances or targets.
+  var clauses=raw.split(';'),changed=false;
+  var types='Normal|Fighting|Flying|Poison|Ground|Rock|Bug|Ghost|Steel|Fire|Water|Grass|Electric|Psychic|Ice|Dragon|Dark|Fairy|Stellar';
+  var typeScale=new RegExp('^('+types+') ([0-9]+(?:\\.[0-9]+)?)[x×]$','i');
+  var typeMoveScale=new RegExp('^('+types+')(?:-type)? moves ([0-9]+(?:\\.[0-9]+)?)[x×] damage$','i');
+  var lines=clauses.map(function(clause){
+    var text=clause.trim(),body=text.replace(/\.$/,''),m,result=null;
+    if(/^Attract ignores gender$/i.test(body))result='Attract works regardless of gender';
+    else if(/^Contact burns foes$/i.test(body))result='Contact can burn the opposing Pokémon';
+    else if((m=/^([0-9]+(?:\.[0-9]+)?)[x×] singles damage$/i.exec(body)))
+      result='Damage is multiplied by '+m[1]+'× in single battles';
+    else if((m=typeMoveScale.exec(body)))result=m[1]+'-type moves deal '+m[2]+'× damage';
+    else if((m=typeScale.exec(body)))result=m[1]+'-type damage is '+m[2]+'× normal';
+    if(result){changed=true;return result+'.';}
+    return text;
+  });
+  if(!changed)return raw;
+  // Keep the literal wording of unmatched clauses. Replace separators
+  // with sentence punctuation only when at least one clause was clarified.
+  return lines.filter(Boolean).map(function(line){
+    return /[.!?]$/.test(line)?line:line+'.';
+  }).join(' ');
+}
 // Admit prose only behind a discovered record's aligned ROM pointer. Names,
 // binary data and unterminated text cannot identify a description field.
 function readReferenceProse(b,ptr,max,minWords){
@@ -1475,6 +1544,33 @@ function findExpansionRematchLocations(b,maps,byId,linked){
   return candidates.length===1?candidates[0]:null;
 }
 
+// A rematch family comes only from an unambiguous compiled row. Shared
+// names alone do not establish identity (e.g. unrelated trainers).
+function markTrainerRematchFamilies(rows,byId){
+  var matches=new Map(),validRows=[];
+  rows.forEach(function(row){
+    var base=byId.get(row.base);
+    if(!row.names||!base||row.ids.length<2||row.ids[0]!==row.base||
+      !row.ids.every(function(id){
+        var trainer=byId.get(id);
+        return trainer&&trainer.name===base.name&&trainer.classId===base.classId&&trainer.portraitId===base.portraitId;
+      }))return;
+    validRows.push(row);
+    row.ids.forEach(function(id){
+      if(!matches.has(id))matches.set(id,[]);
+      matches.get(id).push(row.base);
+    });
+  });
+  validRows.forEach(function(row){
+    if(!row.ids.every(function(id){var m=matches.get(id);return m&&m.length===1&&m[0]===row.base;}))return;
+    row.ids.forEach(function(id,index){
+      var trainer=byId.get(id);
+      trainer.rematchFamilyId=row.base;
+      trainer.rematchSequence=index;
+    });
+  });
+}
+
 // Clear-ROM Expansion event script layouts from the public script command
 // table/macros. Walk only anchored, supported bytecode; never search script
 // data for raw opcode/ID pairs or emulate opaque native calls.
@@ -1603,6 +1699,7 @@ function readDirectTrainerLocations(b,mapHeaders,teams,warnings){
   if(found.size<4||matchedMaps.size<2)return;
   var indexed=findExpansionRematchLocations(b,mapHeaders,byId,found);
   var rematchAdded=new Set();
+  if(indexed)markTrainerRematchFamilies(indexed.rows,byId);
   if(indexed)for(var row of indexed.rows)for(var id of row.ids){
     if(!found.has(id))rematchAdded.add(id);
     add(id,row.map,'Indexed rematch location');
@@ -1622,7 +1719,7 @@ function readDirectTrainerLocations(b,mapHeaders,teams,warnings){
 function readDirectItemLocations(b,mapHeaders,itemDetails,warnings){
   if(!Array.isArray(mapHeaders)||!itemDetails)return null;
   var byItem=new Map(),ballScripts=new Map(),matched=new Set(),
-    counts={fixedPickups:0,hiddenPickups:0,shopStock:0},visitedMaps=new Set();
+    counts={fixedPickups:0,hiddenPickups:0,scriptedGifts:0,shopStock:0},visitedMaps=new Set();
   function known(id){return id>0&&Object.prototype.hasOwnProperty.call(itemDetails,id)
     &&itemDetails[id]&&typeof itemDetails[id].name==='string'&&itemDetails[id].name.trim().length>1;}
   function ptr(at,min){
@@ -1637,11 +1734,13 @@ function readDirectItemLocations(b,mapHeaders,itemDetails,warnings){
     var locations=byItem.get(id),where={location:mapName(map),mapGroup:map.mapGroup,mapNumber:map.mapNumber,
       source:'verified-compiled-map-events',kind:kind,method:kind==='shopStock'?
         (conditional?'Shop stock (progress-dependent branch)':'Shop stock'):
-        (kind==='hiddenPickups'?'Hidden item':'Item ball')+' · ('+x+', '+y+')'+(qty>1?' ×'+qty:'')};
+        (kind==='hiddenPickups'?'Hidden item':kind==='scriptedGifts'?
+          (conditional?'Scripted gift (conditional)':'Scripted gift'):'Item ball')+
+        ' · ('+x+', '+y+')'+(qty>1?' ×'+qty:'')};
     if(floor){where.x=x;where.y=y;where.quantity=qty;}
-    if(kind==='shopStock')where.conditional=!!conditional;
+    if(kind==='shopStock'||kind==='scriptedGifts')where.conditional=!!conditional;
     if(locations.has(k)){
-      if(kind==='shopStock'&&!conditional&&locations.get(k).conditional)locations.set(k,where);
+      if((kind==='shopStock'||kind==='scriptedGifts')&&!conditional&&locations.get(k).conditional)locations.set(k,where);
       return;
     }
     locations.set(k,where);
@@ -1708,6 +1807,85 @@ function readDirectItemLocations(b,mapHeaders,itemDetails,warnings){
     martCache.set(start,found);
     return found;
   }
+  // Follow only whole, source-confirmed opcodes from a verified event.
+  // This is bounded static literal provenance, not script execution. Unknown
+  // effects terminate the path; never make a gift from a bare opcode match.
+  var scriptCache=new Map();
+  var noArg=new Set([0x5a,0x66,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x30,0x32]);
+  var shortArg=new Set([0x28,0x29,0x2a,0x2f,0x31,0x51]);
+  function scriptedItems(start){
+    if(start==null||start<0xc0)return [];
+    if(scriptCache.has(start))return scriptCache.get(start);
+    var found=[],seen=new Set(),steps=0,pending=[{pc:start,stack:[],item:null,qty:null,cmp:false,conditional:false}];
+    while(pending.length&&steps<96){
+      var state=pending.pop(),pc=state.pc,stack=state.stack,item=state.item,
+        qty=state.qty,cmp=state.cmp,conditional=state.conditional;
+      while(pc>=0xc0&&pc<b.length&&steps++<96){
+        var key=[pc,stack.join(','),item,qty,cmp,conditional].join('|');
+        if(seen.has(key))break;
+        seen.add(key);
+        var op=b[pc];
+        if(op===2)break;
+        if(op===3){if(!stack.length)break;pc=stack[stack.length-1];stack=stack.slice(0,-1);continue;}
+        if(op>=4&&op<=7){
+          var branch=op>=6,isCall=op===4||op===7,len=branch?6:5;
+          var dest=ptr(pc+(branch?2:1),1);
+          if(dest==null||dest<0xc0||(isCall&&stack.length>=3))break;
+          if(branch){
+            if(!cmp||b[pc+1]>5||pending.length>=12)break;
+            pending.push({pc:pc+len,stack:stack,item:item,qty:qty,cmp:false,conditional:true});
+            conditional=true;cmp=false;
+          }
+          if(isCall)stack=stack.concat(pc+len);
+          pc=dest;continue;
+        }
+        if(noArg.has(op)){pc++;continue;}
+        if(shortArg.has(op)&&pc+3<=b.length){pc+=3;continue;}
+        if(op===0x2b&&pc+3<=b.length&&u16(b,pc+1)){cmp=true;pc+=3;continue;}
+        if((op===0x21||op===0x22)&&pc+5<=b.length&&u16(b,pc+1)>=0x4000
+          &&(op!==0x22||u16(b,pc+3)>=0x4000)){cmp=true;pc+=5;continue;}
+        if(op===0x6e&&pc+3<=b.length){pc+=3;continue;} // yes/no stores its result; compare is separate
+        if((op===0x16||op===0x1a)&&pc+5<=b.length){
+          var reg=u16(b,pc+1),value=u16(b,pc+3);
+          if(reg<0x4000)break;
+          // SetOrCopyVar with a variable operand is not a literal.
+          if(op===0x1a&&value>=0x4000)value=null;
+          if(reg===0x8000)item=value;
+          if(reg===0x8001)qty=value;
+          pc+=5;continue;
+        }
+        if(op===0x67&&ptr(pc+1,1)!=null){pc+=5;continue;}
+        if((op===0x4f||op===0x50)&&pc+(op===0x4f?7:9)<=b.length&&ptr(pc+3,1)!=null){
+          pc+=op===0x4f?7:9;continue;
+        }
+        if(op===0x0f&&pc+8<=b.length&&b[pc+1]===0&&ptr(pc+2,1)!=null
+          &&b[pc+6]===9&&b[pc+7]>=2&&b[pc+7]<=6){cmp=false;pc+=8;continue;}
+        if(op===0x09&&pc+2<=b.length&&b[pc+1]<=1){
+          if(known(item)&&qty>0&&qty<=999)
+            found.push({id:item,qty:qty,conditional:conditional,kind:b[pc+1]===0?'scriptedGifts':'fixedPickups'});
+          // The standard script uses these scratch variables. Do not reuse
+          // them across this call or infer its result.
+          item=qty=null;cmp=false;pc+=2;continue;
+        }
+        if(op===0x86){
+          var list=martList(ptr(pc+1,2));
+          if(list)found.push({list:list,conditional:conditional,kind:'shopStock'});
+        }
+        break;
+      }
+    }
+    scriptCache.set(start,found);
+    return found;
+  }
+  function readScriptRewards(script,map,x,y,coordinate){
+    for(var award of scriptedItems(script)){
+      if(award.kind==='shopStock'){
+        for(var item of award.list)record(item,map,'shopStock',null,null,1,coordinate||award.conditional);
+      }else if(award.kind==='scriptedGifts'||!coordinate){
+        record(award.id,map,award.kind,x,y,award.qty,coordinate||award.conditional);
+      }
+    }
+  }
   for(var map of mapHeaders){
     if(!map||!Number.isInteger(map.header)||map.header<0||map.header+8>b.length
       ||!Number.isInteger(map.mapGroup)||!Number.isInteger(map.mapNumber))continue;
@@ -1725,6 +1903,11 @@ function readDirectItemLocations(b,mapHeaders,itemDetails,warnings){
       var hidden=u32(b,e+8),id=hidden&2047,qty=(hidden>>>24)&127;
       if(qty)record(id,map,'hiddenPickups',x,y,qty,false);
     }
+    var coords=ptr(events+12,b[events+2]*16);
+    if(b[events+2]&&coords!=null&&!(coords&3))for(var j=0;j<b[events+2];j++){
+      var c=coords+j*16,x=u16(b,c),y=u16(b,c+2);
+      if(x<w&&y<h)readScriptRewards(ptr(c+12,1),map,x,y,true);
+    }
     var objects=ptr(events+4,b[events]*24);
     if(!b[events]||objects==null||(objects&3))continue;
     for(var i=0;i<b[events];i++){
@@ -1741,6 +1924,7 @@ function readDirectItemLocations(b,mapHeaders,itemDetails,warnings){
       }
       if(!id)for(var inventory of martScript(script))for(var item of inventory.list)
         record(item,map,'shopStock',null,null,1,inventory.conditional);
+      if(!id)readScriptRewards(script,map,x,y,false);
     }
   }
   var confirmed=Array.from(ballScripts.values()).filter(function(rows){
@@ -1756,7 +1940,7 @@ function readDirectItemLocations(b,mapHeaders,itemDetails,warnings){
   }
   counts.maps=matched.size;
   if(Array.isArray(warnings))warnings.push('Verified '+counts.fixedPickups+' item balls, '+counts.hiddenPickups+
-    ' hidden pickups and '+counts.shopStock+' item/shop pairs from compiled maps. Dynamic stock, scripted gifts and other acquisition paths were not inferred.');
+    ' hidden pickups, '+counts.scriptedGifts+' scripted gift sites and '+counts.shopStock+' item/shop pairs from compiled maps. Dynamic stock and unproven routes through scripts are omitted.');
   return counts;
 }
 
@@ -1996,9 +2180,11 @@ function importRom(value,options){
       var descriptions={},described=0,ids=Object.keys(data.abilities);
       ids.forEach(function(id){
         var p=rhh.abilitiesPointer+id*modernAbilities.stride,
-          description=readShortDescription(b,u32(b,p+modernAbilities.stride-8),220);
+          raw=readAbilityDescription(b,u32(b,p+modernAbilities.stride-8),220),
+          description=clarifyAbilityDescription(raw);
         if(description)described++;
         descriptions[id]={name:data.abilities[id],description:description,flags:[]};
+        if(description!==raw)descriptions[id].descriptionRaw=raw;
       });
       if(described>=ids.length*.65)data.abilityDetails=descriptions;
     }
@@ -2188,5 +2374,5 @@ async function importRomAsync(value,options){
   else imported.warnings.push(integrity.reason||'Indexed ROM source identity could not be verified.');
   return imported;
 }
-return {findExpansionRematchLocations:findExpansionRematchLocations,readModernMachineIconPairs:readModernMachineIconPairs,readDirectItemLocations:readDirectItemLocations,readDirectTrainerLocations:readDirectTrainerLocations,scanExpansionTrainerPortraits:scanExpansionTrainerPortraits,decodeSmolGba:decodeSmolGba,createBattleSpriteReader:createBattleSpriteReader,readModernItemIcon:readModernItemIcon,createModernItemIconReader:createModernItemIconReader,readModernEvolutionList:readModernEvolutionList,scanExpansionTrainerTeams:scanExpansionTrainerTeams,scanTimedWildEncounters:scanTimedWildEncounters,scanWildEncounters:scanWildEncounters,importRomAsync:importRomAsync,verifyIndexedSource:verifyIndexedSource,sha256Hex:sha256Hex,portableSha256:portableSha256,importRom:importRom,readIcon:readIcon,tilesToRgba:tilesToRgba,lz77:lz77,crc32:crc32,gbaString:gbaString,scanHeader:scanHeader,scanRhh:scanRhh,inferSpeciesLayoutFromStructure:inferSpeciesLayoutFromStructure,parseEmbedded:parseEmbedded,MAGIC:MAGIC};
+return {readAbilityDescription:readAbilityDescription,clarifyAbilityDescription:clarifyAbilityDescription,markTrainerRematchFamilies:markTrainerRematchFamilies,findExpansionRematchLocations:findExpansionRematchLocations,readModernMachineIconPairs:readModernMachineIconPairs,readDirectItemLocations:readDirectItemLocations,readDirectTrainerLocations:readDirectTrainerLocations,scanExpansionTrainerPortraits:scanExpansionTrainerPortraits,decodeSmolGba:decodeSmolGba,createBattleSpriteReader:createBattleSpriteReader,readModernItemIcon:readModernItemIcon,createModernItemIconReader:createModernItemIconReader,readModernEvolutionList:readModernEvolutionList,scanExpansionTrainerTeams:scanExpansionTrainerTeams,scanTimedWildEncounters:scanTimedWildEncounters,scanWildEncounters:scanWildEncounters,importRomAsync:importRomAsync,verifyIndexedSource:verifyIndexedSource,sha256Hex:sha256Hex,portableSha256:portableSha256,importRom:importRom,readIcon:readIcon,tilesToRgba:tilesToRgba,lz77:lz77,crc32:crc32,gbaString:gbaString,scanHeader:scanHeader,scanRhh:scanRhh,inferSpeciesLayoutFromStructure:inferSpeciesLayoutFromStructure,parseEmbedded:parseEmbedded,MAGIC:MAGIC};
 });

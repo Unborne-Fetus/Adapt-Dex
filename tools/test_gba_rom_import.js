@@ -6,6 +6,40 @@ function put32(b,o,n){b[o]=n&255;b[o+1]=n>>>8&255;b[o+2]=n>>>16&255;b[o+3]=n>>>2
 function put16(b,o,n){b[o]=n&255;b[o+1]=n>>>8&255;}
 function writeAscii(b,o,s){for(let i=0;i<s.length;i++)b[o+i]=s.charCodeAt(i);}
 function writeGba(b,o,s){for(let i=0;i<s.length;i++){let v=s.charCodeAt(i);b[o+i]=v>=65&&v<=90?0xBB+v-65:v>=97&&v<=122?0xD5+v-97:v>=48&&v<=57?0xA1+v-48:0;}b[o+s.length]=0xFF;}
+// Compiled prose must retain punctuation that carries battle mechanics.
+function abilityBytes(str){
+  const glyph={' ':0,';':0x36,'%':0x5b,'+':0x2e,'/':0xba,'(':0x5c,')':0x5d,
+    '.':0xad,'-':0xae,'×':0xb9,',':0xb8,'\n':0xfe};
+  return Array.from(str,c=>{
+    if(Object.prototype.hasOwnProperty.call(glyph,c))return glyph[c];
+    const n=c.charCodeAt(0);
+    if(n>=65&&n<=90)return 0xbb+n-65;
+    if(n>=97&&n<=122)return 0xd5+n-97;
+    if(n>=48&&n<=57)return 0xa1+n-48;
+    throw new Error('Missing synthetic GBA glyph: '+c);
+  });
+}
+function readAbilityBytes(array){
+  const rom=new Uint8Array(512);rom.set(array,64);return R.readAbilityDescription(rom,0x08000040,240);
+}
+const compactAbility='Contact burns foes; Attract ignores gender; Fire 1.15x.';
+assert.equal(readAbilityBytes([...abilityBytes(compactAbility),0xff]),compactAbility);
+assert.equal(R.clarifyAbilityDescription(compactAbility),
+  'Contact can burn the opposing Pokémon. Attract works regardless of gender. Fire-type damage is 1.15× normal.');
+const exactChance='10% chance to heal 1/6 HP (+2 Speed); foes take 1.2× damage.';
+assert.equal(readAbilityBytes([...abilityBytes(exactChance),0xff]),exactChance);
+assert.equal(R.clarifyAbilityDescription(exactChance),exactChance);
+const constrained='Contact burns foes only if below 50% HP; Fire 1.15x.';
+assert.equal(R.clarifyAbilityDescription(constrained),
+  'Contact burns foes only if below 50% HP. Fire-type damage is 1.15× normal.');
+assert.equal(R.clarifyAbilityDescription('Fire deals 50% less damage; comes at a cost'),
+  'Fire deals 50% less damage; comes at a cost');
+assert.equal(readAbilityBytes([0xfc,4,0xb8,0xfd,0xff,...abilityBytes(exactChance),0xff]),exactChance);
+assert.equal(readAbilityBytes([...abilityBytes('Raises '),0xfc,0x0c,0xfb,...abilityBytes('2 Speed.'),0xff]),'Raises +2 Speed.');
+const unresolved=readAbilityBytes([...abilityBytes('Changes '),0xfd,1,...abilityBytes('; Fire 1.15x.'),0xff]);
+assert.equal(unresolved,'Changes [unresolved text]; Fire 1.15x.');
+assert.equal(R.clarifyAbilityDescription(unresolved),unresolved);
+assert.equal(readAbilityBytes([...abilityBytes('No text terminator')]),'');
 function baseRom(){
   let b=new Uint8Array(1024*1024);
   b.fill(255);b[0xB2]=0x96;

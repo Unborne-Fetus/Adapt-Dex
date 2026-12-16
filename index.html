@@ -804,12 +804,6 @@ header.top{border-bottom-color:#a17b0d;}
       <aside class="route-list" id="route-list" aria-label="Encounter locations"></aside>
       <div class="route-detail" id="route-detail" aria-live="polite"></div>
     </div>
-    <section id="map-catalog-section" class="dex-card" style="margin-top:18px;display:none;">
-      <div class="section-heading"><h3>All maps from the ROM</h3><span id="map-catalog-count" class="count"></span></div>
-      <p class="dex-muted">Includes new routes, towns, buildings, caves and maps with no wild encounters. Select a map to view its connected maps and warp destinations.</p>
-      <input id="map-catalog-search" type="search" placeholder="Find a route, city or map ID…" aria-label="Search all imported maps" style="width:100%;margin:10px 0;">
-      <div id="map-catalog-list" style="display:grid;gap:7px;"></div>
-    </section>
   </section>
 
   <section id="dex-tab-panel" class="main-tab-panel" role="tabpanel" aria-labelledby="tab-dex" style="display:none;">
@@ -1693,7 +1687,7 @@ var ROUTE_DATA = [];
 var selectedRouteId = null;
 var selectedDexSpeciesId = null;
 var TRAINER_DATA = [];
-var selectedTrainerConstant = null, selectedTrainerRoster = 1;
+var selectedTrainerConstant = null, selectedTrainerStage = null, selectedTrainerRoster = 1;
 var ITEM_DETAILS = {};
 var selectedItemId = null;
 var MOVE_DETAILS = {};
@@ -2985,32 +2979,7 @@ function consolidateRouteAreas(areas){
   return groups;
 }
 
-function renderMapCatalog(){
-  var section=document.getElementById('map-catalog-section'),list=document.getElementById('map-catalog-list');
-  if(!section||!list)return;
-  var catalog=(ROM_ACTIVE_DATA&&ROM_ACTIVE_DATA.mapCatalog)||(BUNDLED_DATA&&BUNDLED_DATA.mapCatalog)||[];
-  section.style.display=catalog.length?'block':'none';
-  if(!catalog.length)return;
-  var query=(document.getElementById('map-catalog-search').value||'').trim().toLowerCase();
-  var filtered=catalog.filter(function(map){
-    return [map.id,map.name,map.section,map.region].some(function(x){return String(x||'').toLowerCase().includes(query);});
-  });
-  document.getElementById('map-catalog-count').textContent=filtered.length+' / '+catalog.length+' maps';
-  list.innerHTML='';
-  if(!filtered.length){list.appendChild(el('div',{class:'dex-muted',text:'No maps match the search.'}));return;}
-  filtered.slice(0,150).forEach(function(map){
-    var card=document.createElement('details');
-    card.style.cssText='padding:9px;border:1px solid var(--line);background:var(--panel-2);';
-    card.appendChild(el('summary',{text:String(map.name||map.id)+' · '+String(map.region||map.section||'Map')}));
-    var items=(map.connections||[]).map(function(c){return String(c.direction||'Connection')+' → '+String(c.map||'');});
-    (map.warps||[]).forEach(function(w){items.push('Warp → '+String(w.map||'')+(w.warpId?' (#'+w.warpId+')':''));});
-    card.appendChild(el('div',{class:'dex-muted',style:'margin-top:7px;',text:map.id+' · '+(items.length?items.join(' · '):'No known connections or warps')}));
-    list.appendChild(card);
-  });
-  if(filtered.length>150)list.appendChild(el('div',{class:'dex-muted',text:'Showing the first 150 results. Search to narrow the list.'}));
-}
 function renderRouteEncounters(){
-  renderMapCatalog();
   var list = document.getElementById('route-list');
   var detail = document.getElementById('route-detail');
   if (!list || !detail) return;
@@ -3768,7 +3737,8 @@ function renderTrainerClassOptions(){
 function trainerSearchText(t){
   var parts=[t.name,t.class,t.ai,t.battleType,t.items,t.pic];
   (t.locations||[]).forEach(function(loc){parts.push(loc.location,loc.method);});
-  (t.party||[]).forEach(function(m){
+  var allParties=[t.party||[]].concat((t.compiledVariants||[]).map(function(variant){return variant.party||[];}));
+  allParties.flat().forEach(function(m){
     parts.push(m.species,m.nickname,m.item);
     Object.keys(m.fields||{}).forEach(function(k){parts.push(k,m.fields[k]);});
     (m.moves||[]).forEach(function(move){parts.push(move);});
@@ -3801,13 +3771,28 @@ function renderTrainerTeams(){
   var q=(document.getElementById('trainer-search').value||'').trim().toLowerCase();
   var classFilter=document.getElementById('trainer-class').value;
   var sizeFilter=document.getElementById('trainer-size').value;
-  var filtered=TRAINER_DATA.filter(function(t){
-    if(t.constant==='TRAINER_NONE') return false;
-    if(classFilter!=='all' && (t.class||'Pkmn Trainer')!==classFilter) return false;
-    if(sizeFilter!=='all' && String((t.party||[]).length)!==sizeFilter) return false;
-    return !q || trainerSearchText(t).includes(q);
+  function groupMatches(t){
+    if(classFilter!=='all' && (t.class||'Pkmn Trainer')!==classFilter)return false;
+    if(sizeFilter!=='all'){
+      var sizes=[(t.party||[]).length].concat((t.compiledVariants||[]).map(function(v){return (v.party||[]).length;}));
+      if(!sizes.includes(Number(sizeFilter)))return false;
+    }
+    return !q||trainerSearchText(t).includes(q);
+  }
+  var families=new Map();
+  TRAINER_DATA.forEach(function(t){
+    if(t.constant==='TRAINER_NONE')return;
+    var key=Number.isInteger(t.rematchFamilyId)?'rematch:'+t.rematchFamilyId:t.constant;
+    if(!families.has(key))families.set(key,[]);
+    families.get(key).push(t);
   });
-  document.getElementById('trainer-count').textContent=filtered.length+' of '+Math.max(0,TRAINER_DATA.length-1)+' trainers';
+  var filtered=[];
+  families.forEach(function(members){
+    members.sort(function(a,b){return (a.rematchSequence||0)-(b.rematchSequence||0);});
+    var matched=members.filter(groupMatches);
+    if(matched.length)filtered.push({base:members[0],members:members,matched:matched});
+  });
+  document.getElementById('trainer-count').textContent=filtered.length+' of '+families.size+' trainers';
   list.innerHTML=''; detail.innerHTML='';
   if(!TRAINER_DATA.length){
     list.appendChild(el('div',{class:'route-empty',text:'Trainer team data is not loaded.'}));
@@ -3817,8 +3802,13 @@ function renderTrainerTeams(){
     list.appendChild(el('div',{class:'route-empty',text:'No trainers match these filters.'}));
     return;
   }
-  if(!filtered.some(function(t){return t.constant===selectedTrainerConstant;})){selectedTrainerConstant=filtered[0].constant;selectedTrainerRoster=1;}
-  appendChunkedButtons(list,filtered,function(t){
+  if(!filtered.some(function(group){return group.base.constant===selectedTrainerConstant;})){
+    selectedTrainerConstant=filtered[0].base.constant;
+    selectedTrainerStage=filtered[0].matched[0].constant;
+    selectedTrainerRoster=1;
+  }
+  appendChunkedButtons(list,filtered,function(group){
+    var t=group.base;
     var btn=el('button',{class:'trainer-entry'+(t.constant===selectedTrainerConstant?' active':'')});
     var portraitSrc=trainerPortraitSrc(t);
     if(portraitSrc){
@@ -3827,14 +3817,18 @@ function renderTrainerTeams(){
     }
     var left=el('span',{class:'trainer-entry-text'});
     left.appendChild(el('strong',{text:t.name||t.constant.replace(/^TRAINER_/,'')}));
-    left.appendChild(el('small',{text:t.class||'Pkmn Trainer'}));
+    var place=t.locations&&t.locations[0]&&t.locations[0].location;
+    left.appendChild(el('small',{text:[t.class||'Pkmn Trainer',place].filter(Boolean).join(' · ')}));
     btn.appendChild(left);
-    btn.appendChild(el('span',{class:'trainer-entry-count',text:(t.party||[]).length+' mon'}));
-    btn.addEventListener('click',function(){selectedTrainerConstant=t.constant;selectedTrainerRoster=1;renderTrainerTeams();});
+    btn.appendChild(el('span',{class:'trainer-entry-count',text:group.members.length>1?group.members.length+' battles':(t.party||[]).length+' mon'}));
+    btn.addEventListener('click',function(){
+      selectedTrainerConstant=t.constant;selectedTrainerStage=group.matched[0].constant;selectedTrainerRoster=1;renderTrainerTeams();
+    });
     return btn;
   },120);
-  var t=filtered.find(function(x){return x.constant===selectedTrainerConstant;});
-  if(!t) return;
+  var group=filtered.find(function(x){return x.base.constant===selectedTrainerConstant;});
+  if(!group)return;
+  var t=group.members.find(function(x){return x.constant===selectedTrainerStage;})||group.matched[0];
   var head=el('section',{class:'trainer-detail-head'});
   var heroSrc=trainerPortraitSrc(t);
   if(heroSrc){
@@ -3864,6 +3858,17 @@ function renderTrainerTeams(){
   }
   detail.appendChild(locationCard);
 
+  if(group.members.length>1){
+    var battleLabel=el('label',{text:'Battle '});
+    var battleSelect=el('select',{'aria-label':'Trainer battle or rematch'});
+    group.members.forEach(function(member,index){
+      battleSelect.appendChild(el('option',{value:member.constant,text:index===0?'First battle':'Rematch '+index}));
+    });
+    battleSelect.value=t.constant;
+    battleSelect.addEventListener('change',function(){selectedTrainerStage=battleSelect.value;selectedTrainerRoster=1;renderTrainerTeams();});
+    battleLabel.appendChild(battleSelect);
+    detail.appendChild(battleLabel);
+  }
   var roster=t.party||[];
   if(Array.isArray(t.compiledVariants)&&t.compiledVariants.length){
     var rosterLabel=el('label',{text:'Compiled roster '});
@@ -4220,6 +4225,12 @@ function renderAbilities(){
   var hero=el('section',{class:'reference-hero'});
   hero.appendChild(el('h2',{text:ability.name||('Ability #'+selectedAbilityReferenceId)}));
   hero.appendChild(el('div',{class:ability.description?'reference-description':'dex-muted',text:ability.description||'No ability description is present in the loaded game data.'}));
+  if(ability.descriptionRaw&&ability.descriptionRaw!==ability.description){
+    var original=el('details',{class:'dex-muted',style:'margin-top:8px;'});
+    original.appendChild(el('summary',{text:'Original ROM wording'}));
+    original.appendChild(el('p',{text:ability.descriptionRaw}));
+    hero.appendChild(original);
+  }
   detail.appendChild(hero);
 
   if((ability.flags||[]).length){
@@ -4623,7 +4634,7 @@ function applyRomReferenceData(data){
   ROUTE_DATA=Array.isArray(data.routeEncounters)?data.routeEncounters:[];
   if(Number.isInteger(data.shinyOdds)&&data.shinyOdds>0)GAME_SHINY_ODDS=data.shinyOdds;
   MOVE_LEARNERS_INDEX=null;ABILITY_USERS_INDEX=null;
-  selectedRouteId=null;selectedTrainerConstant=null;selectedTrainerRoster=1;
+  selectedRouteId=null;selectedTrainerConstant=null;selectedTrainerStage=null;selectedTrainerRoster=1;
   rebuildNameData();refreshBoxLevels();updateDataStatus();
 }
 var currentRomReport=null;
@@ -4778,7 +4789,6 @@ document.getElementById('dex-type').addEventListener('change', renderPokedex);
 document.getElementById('dex-status').addEventListener('change', renderPokedex);
 document.getElementById('dex-order').addEventListener('change', renderPokedex);
 document.getElementById('route-search').addEventListener('input', renderRouteEncountersDebounced);
-document.getElementById('map-catalog-search').addEventListener('input',renderMapCatalog);
 document.getElementById('route-kind').addEventListener('change', renderRouteEncounters);
 document.getElementById('route-order').addEventListener('change', renderRouteEncounters);
 document.getElementById('encounter-method').addEventListener('change', renderRouteEncounters);
@@ -5120,7 +5130,7 @@ async function openCompatLaunchSession(){
     var counts=result.counts||{};
     document.querySelector('.brand p').textContent=(result.details.title||compatLaunchRom&&compatLaunchRom.name||'GitHub index')+' · '+(compatLaunchGithubIndex?'GitHub reference only':result.complete?'Full':'Partial')+' game data';
     // Let reference tabs and their filters refresh from this game's data.
-    ['dex-search','move-search','ability-search','item-search','trainer-search','route-search','map-catalog-search'].forEach(function(id){var field=document.getElementById(id);if(field)field.value='';});
+    ['dex-search','move-search','ability-search','item-search','trainer-search','route-search'].forEach(function(id){var field=document.getElementById(id);if(field)field.value='';});
     ['dex-type','dex-status','move-type','move-category','trainer-class','trainer-size','route-kind','route-order','encounter-method'].forEach(function(id){var field=document.getElementById(id);if(field&&field.options&&field.options.length)field.selectedIndex=0;});
     document.getElementById('btn-change-game').hidden=false;
     var importSummary=document.getElementById('compat-import-summary');

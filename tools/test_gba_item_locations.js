@@ -30,7 +30,7 @@ b.set([0x1a,0,0x80,3,0,0x1a,1,0x80,4,0,9,1,2],0x430);
 b.set([0x6a,0x2b,1,0,6,1],0x460);ptr(0x466,0x480);b[0x46a]=0x86;b[0x46f]=2;
 b[0x480]=0x86;ptr(0x481,0x4a0);u16(0x4a0,1);u16(0x4a2,2);u16(0x4a4,0);
 const result=readDirectItemLocations(b,maps,itemDetails,[]);
-assert.deepStrictEqual(result,{fixedPickups:6,hiddenPickups:2,shopStock:4,maps:2});
+assert.deepStrictEqual(result,{fixedPickups:6,hiddenPickups:2,scriptedGifts:0,shopStock:4,maps:2});
 assert(itemDetails[1].locations.some(l=>l.x===2&&l.quantity===3));
 assert(itemDetails[2].locations.some(l=>l.kind==='hiddenPickups'&&l.x===5&&l.y===6&&l.quantity===3));
 assert(itemDetails[2].locations.some(l=>l.kind==='shopStock'&&l.conditional));
@@ -42,3 +42,30 @@ assert.equal(rejected.fixedPickups,2);
 assert.equal(rejected.shopStock,0);
 assert(!malformed[1].locations);
 console.log('GBA item locations: mapped pickups and conditional mart, rejected bad records');
+
+// An object wrapper calls a gift subroutine and then a shop subroutine. It
+// branches only from an explicitly decoded checkflag; duplicate results
+// from two map objects do not collapse across distinct maps.
+for(let i=0;i<2;i++){
+  const ev=0x140+i*0x100,o=0x160+i*0x100,a=o+4*24;
+  b[ev]=5;b[a]=5;u16(a+4,6);u16(a+6,7);ptr(a+16,0x600);
+}
+b[0x600]=4;ptr(0x601,0x620);b[0x605]=4;ptr(0x606,0x650);b[0x60a]=2;
+// Set a known item, then (if appropriate) explicitly assign its quantity.
+b.set([0x16,0,0x80,3,0,0x2b,1,0,6,1],0x620);ptr(0x62a,0x640);
+b[0x62e]=3;
+b.set([0x1a,1,0x80,2,0,9,0,3],0x640);
+b[0x650]=0x86;ptr(0x651,0x670);b[0x655]=3;
+u16(0x670,2);u16(0x672,3);u16(0x674,0);
+const wrapped={1:{name:'Potion'},2:{name:'Antidote'},3:{name:'Ether'}};
+const additional=readDirectItemLocations(b,maps,wrapped,[]);
+assert.equal(additional.scriptedGifts,2);
+assert.equal(additional.shopStock,4);
+assert(wrapped[3].locations.some(l=>l.kind==='scriptedGifts'&&l.x===6&&l.y===7&&l.quantity===2&&l.conditional));
+assert(wrapped[3].locations.some(l=>l.kind==='shopStock'));
+const blocked={1:{name:'Potion'},2:{name:'Antidote'},3:{name:'Ether'}};
+b[0x640]=0x23; // Opaque native command invalidates the gift path.
+b[0x650]=5;ptr(0x651,0x650); // Loop never reaches a mart operation.
+const safe=readDirectItemLocations(b,maps,blocked,[]);
+assert.equal(safe.scriptedGifts,0);assert.equal(safe.shopStock,0);
+console.log('GBA item locations: bounded wrapped shop and conditional gift scripts passed');
